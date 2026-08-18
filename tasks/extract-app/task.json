@@ -1,0 +1,33 @@
+{
+  "name": "{archive} 提取安装包",
+  "description": "从设备中提取指定应用的安装包文件（hap/hsp），自动拉取并计算 SHA256 校验",
+  "runtime": "python",
+  "entry": "main.py",
+  "workdir": ".",
+  "env": {
+    "PYTHONIOENCODING": "utf-8"
+  },
+  "params": [
+    {
+      "key": "device_id",
+      "label": "设备",
+      "type": "device",
+      "required": true,
+      "description": "从设备列表中选择目标设备"
+    },
+    {
+      "key": "pkg_name",
+      "label": "应用",
+      "type": "app",
+      "required": true,
+      "description": "从应用列表中选择要提取的应用"
+    },
+    {
+      "key": "output_dir",
+      "label": "输出目录",
+      "type": "path",
+      "required": false,
+      "description": "安装包保存目录，默认为当前工作目录"
+    }
+  ]
+}

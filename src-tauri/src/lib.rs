@@ -1,0 +1,2041 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+mod api_server;
+mod embedded;
+
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use tauri::{Emitter, Manager};
+
+use base64::Engine;
+use rusqlite::Connection;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub model: Option<String>,
+    pub state: String,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+pub struct AppInfo {
+    pub bundle_name: String,
+    pub app_name: String,
+    pub version: String,
+    pub is_system: bool,
+    pub is_launchable: bool,
+    pub module_name: String,
+    #[serde(default)]
+    pub icon_url: String,
+}
+
+/// App version embedded at compile time, used to decide whether to redeploy tools.
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Platform-specific subdirectory name under `bin/`.
+/// "linux" on Linux, "windows" on Windows.
+#[cfg(target_os = "linux")]
+const BIN_PLATFORM: &str = "linux";
+#[cfg(target_os = "windows")]
+const BIN_PLATFORM: &str = "windows";
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+const BIN_PLATFORM: &str = "unknown";
+
+/// The hdc binary name (with platform-appropriate suffix).
+#[cfg(target_os = "windows")]
+const HDC_BINARY: &str = "hdc.exe";
+#[cfg(not(target_os = "windows"))]
+const HDC_BINARY: &str = "hdc";
+
+/// Resolve the hdc binary path: prefer the deployed copy, then bundled, then PATH.
+fn resolve_hdc() -> Option<String> {
+    // 1. Deployed tools directory (app_data_dir/tools/bin/<platform>/hdc)
+    if let Some(data_dir) = dirs::data_dir() {
+        let deployed = data_dir.join("foxbox").join("tools").join("bin").join(BIN_PLATFORM).join(HDC_BINARY);
+        if deployed.is_file() {
+            return Some(deployed.to_string_lossy().to_string());
+        }
+    }
+    // 2. Walk up from the executable to find bin/<platform>/hdc
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(mut dir) = exe.parent() {
+            loop {
+                let candidate = dir.join("bin").join(BIN_PLATFORM).join(HDC_BINARY);
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().to_string());
+                }
+                match dir.parent() {
+                    Some(parent) => dir = parent,
+                    None => break,
+                }
+            }
+        }
+    }
+    // 3. Fall back to PATH lookup
+    which::which("hdc").ok().map(|p| p.to_string_lossy().to_string())
+}
+
+/// Build a `Command` for hdc with platform-appropriate library path setup.
+/// On Linux, sets `LD_LIBRARY_PATH` so that `libusb_shared.so` (bundled
+/// alongside hdc) can be found at runtime.
+fn hdc_command(args: &[&str]) -> std::process::Command {
+    let hdc_path = resolve_hdc().unwrap_or_else(|| "hdc".to_string());
+    let mut cmd = std::process::Command::new(&hdc_path);
+    cmd.args(args);
+    #[cfg(unix)]
+    {
+        // If hdc lives in a directory that also contains libusb_shared.so,
+        // add that directory to LD_LIBRARY_PATH so the dynamic linker finds it.
+        if let Some(dir) = std::path::Path::new(&hdc_path).parent() {
+            if dir.join("libusb_shared.so").is_file() {
+                let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                let new_ld = if existing.is_empty() {
+                    dir.to_string_lossy().to_string()
+                } else {
+                    format!("{}:{}", dir.to_string_lossy(), existing)
+                };
+                cmd.env("LD_LIBRARY_PATH", new_ld);
+            }
+        }
+    }
+    cmd
+}
+
+/// Run an hdc command in a background thread and return its stdout.
+/// This avoids blocking the main thread.
+/// If the command fails but still produced stdout, return the stdout
+/// (hdc often returns non-zero exit codes with valid output).
+/// If no stdout at all, return the stderr as an error.
+async fn run_hdc(args: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let output = hdc_command(&arg_refs)
+            .output()
+            .map_err(|e| format!("Failed to run hdc: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if !stdout.trim().is_empty() {
+            // hdc often returns non-zero with valid output
+            Ok(stdout)
+        } else if !output.status.success() {
+            Err(format!("hdc command failed: {stderr}"))
+        } else {
+            Ok(stdout)
+        }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+/// Query a single `param get` value from a device via hdc shell.
+async fn hdc_param_get(device_id: &str, param: &str) -> Option<String> {
+    let result = run_hdc(vec![
+        "-t".into(), device_id.into(),
+        "shell".into(),
+        "param".into(), "get".into(), param.into(),
+    ]).await.ok();
+    result.and_then(|s| {
+        let v = s.trim().to_string();
+        if v.is_empty() || v.starts_with("Error") || v.starts_with("Get parameter") || v == "null" || v == "default" { None } else { Some(v) }
+    })
+}
+
+#[tauri::command]
+async fn list_devices() -> Result<Vec<DeviceInfo>, String> {
+    let stdout = run_hdc(vec!["list".into(), "targets".into()]).await?;
+
+    if stdout.trim().is_empty() {
+        return Ok(vec![]);
+    }
+
+    // Collect device IDs first
+    let mut device_entries: Vec<(String, String)> = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.contains("[Empty]") {
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(2, '\t').collect();
+        let id = parts[0].to_string();
+        let state = parts.get(1).map(|s| s.trim().to_string()).unwrap_or_else(|| "online".to_string());
+        device_entries.push((id, state));
+    }
+
+    // Query device info in parallel for all online devices
+    let mut devices = Vec::new();
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (id, state) in device_entries {
+        join_set.spawn(async move {
+            let (product_name, factory_name, build_product, hardware, market_name, device_type) = if state == "online" {
+                // Query params concurrently for model fallback chain
+                let name_fut = hdc_param_get(&id, "const.product.name");
+                let factory_fut = hdc_param_get(&id, "persist.ril.factory_ca_product_name");
+                let build_fut = hdc_param_get(&id, "const.build.product");
+                let hw_fut = hdc_param_get(&id, "ohos.boot.hardware");
+                let market_fut = hdc_param_get(&id, "const.product.marketname");
+                let type_fut = hdc_param_get(&id, "const.product.devicetype");
+                let (name, factory, build, hw, market, dtype) = tokio::join!(name_fut, factory_fut, build_fut, hw_fut, market_fut, type_fut);
+                (name, factory, build, hw, market, dtype)
+            } else {
+                (None, None, None, None, None, None)
+            };
+
+            // Prefer product_name as the display name, fall back to hardware, then generic
+            let name = product_name
+                .or(hardware.clone())
+                .unwrap_or_else(|| format!("Device {id}"));
+
+            // Model fallback: factory_ca_product_name > marketname > build.product (skip "default") > hardware > devicetype
+            let model = factory_name
+                .or(market_name)
+                .or(build_product.filter(|s| s != "default"))
+                .or(hardware)
+                .or(device_type);
+
+            DeviceInfo {
+                id,
+                name,
+                model,
+                state,
+            }
+        });
+    }
+
+    while let Some(result) = join_set.join_next().await {
+        if let Ok(device) = result {
+            devices.push(device);
+        }
+    }
+
+    Ok(devices)
+}
+
+#[tauri::command]
+async fn get_device_info(device_id: String) -> Result<DeviceInfo, String> {
+    let devices = list_devices().await?;
+    devices
+        .into_iter()
+        .find(|d| d.id == device_id)
+        .ok_or_else(|| format!("Device not found: {device_id}"))
+}
+
+/// Parse `bm dump -a -l` JSON output into a list of (bundle_name, label) tuples.
+/// Output format:
+///   [
+///     { "bundleName": "com.ohos.camera", "label": "相机" },
+///     { "bundleName": "com.ohos.settings", "label": "设置" },
+///     ...
+///   ]
+fn parse_bm_dump_output(stdout: &str) -> Vec<(String, String)> {
+    // Try JSON array format
+    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(stdout) {
+        let mut result = Vec::new();
+        for item in &arr {
+            if let Some(obj) = item.as_object() {
+                let bundle = obj.get("bundleName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let label = obj.get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !bundle.is_empty() {
+                    result.push((bundle, label));
+                }
+            }
+        }
+        return result;
+    }
+
+    // Fallback: parse plain bundle name list (bm dump -a without -l)
+    let mut result = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("ID:") || line.contains("exit main") {
+            continue;
+        }
+        result.push((line.to_string(), String::new()));
+    }
+    result
+}
+
+/// Parse `wukong appinfo` output into a map of bundle_name -> ability_names.
+/// Output format:
+///   BundleName:  com.ohos.camera
+///   AbilityName:  com.ohos.camera.MainAbility
+///   BundleName:  com.ohos.settings
+///   AbilityName:  com.ohos.settings.MainAbility
+fn parse_wukong_appinfo(stdout: &str) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current_bundle = String::new();
+
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.contains("exit main") {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("BundleName:") {
+            current_bundle = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("AbilityName:") {
+            let ability = value.trim().to_string();
+            if !current_bundle.is_empty() && !ability.is_empty() {
+                map.entry(current_bundle.clone()).or_default().push(ability);
+            }
+        }
+    }
+    map
+}
+
+/// Run a raw hdc shell command and return its stdout. Used for debugging.
+#[tauri::command]
+async fn run_hdc_shell(device_id: String, command: String) -> Result<String, String> {
+    // Split the command into args
+    let args: Vec<String> = command.split_whitespace().map(|s| s.to_string()).collect();
+    let mut full_args = vec!["-t".into(), device_id, "shell".into()];
+    full_args.extend(args);
+    run_hdc(full_args).await
+}
+
+/// List all apps on a device. Runs `bm dump -a -l` and `wukong appinfo`
+/// concurrently to return the app list quickly. `is_system` defaults to `false`
+/// and is populated in the background via `bm dump -n` for each bundle.
+#[tauri::command]
+async fn list_apps(app: tauri::AppHandle, device_id: String) -> Result<Vec<AppInfo>, String> {
+    // Run both commands concurrently
+    let bm_all_fut = run_hdc(vec![
+        "-t".into(), device_id.clone(),
+        "shell".into(),
+        "bm".into(), "dump".into(), "-a".into(), "-l".into(),
+    ]);
+    let wukong_fut = run_hdc(vec![
+        "-t".into(), device_id.clone(),
+        "shell".into(),
+        "wukong".into(), "appinfo".into(),
+    ]);
+
+    let (bm_all_result, wukong_result) = tokio::join!(bm_all_fut, wukong_fut);
+
+    let bm_stdout = bm_all_result.map_err(|e| format!("bm dump -a -l: {e}"))?;
+    let bundle_labels = parse_bm_dump_output(&bm_stdout);
+
+    if bundle_labels.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // Parse launchable apps from wukong appinfo
+    let launchable_map = match wukong_result {
+        Ok(wukong_out) if !wukong_out.trim().is_empty() => {
+            parse_wukong_appinfo(&wukong_out)
+        }
+        _ => HashMap::new(),
+    };
+
+    // Build AppInfo list with is_system = false (will be populated in background)
+    let mut apps = Vec::new();
+    let mut bundle_names = Vec::new();
+    for (bundle, label) in bundle_labels {
+        let abilities = launchable_map.get(&bundle);
+        let is_launchable = abilities.is_some();
+        let main_ability = abilities
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default();
+
+        let app_name = if label.is_empty() {
+            bundle
+                .split('.')
+                .last()
+                .unwrap_or(&bundle)
+                .to_string()
+        } else {
+            label
+        };
+
+        bundle_names.push(bundle.clone());
+
+        apps.push(AppInfo {
+            bundle_name: bundle,
+            app_name,
+            version: String::new(),
+            is_system: false,
+            is_launchable,
+            module_name: main_ability,
+            icon_url: String::new(),
+        });
+    }
+
+    // Spawn background task to load is_system for each bundle concurrently
+    let did = device_id.clone();
+    tauri::async_runtime::spawn(async move {
+        load_system_info(app, &did, &bundle_names).await;
+    });
+
+    Ok(apps)
+}
+
+/// Launch an app on the device using `aa start -a <ability> -b <bundle_name>`.
+#[tauri::command]
+async fn launch_app(device_id: String, bundle_name: String, ability_name: String) -> Result<String, String> {
+    let stdout = run_hdc(vec![
+        "-t".into(), device_id,
+        "shell".into(),
+        "aa".into(), "start".into(),
+        "-a".into(), ability_name,
+        "-b".into(), bundle_name,
+    ]).await?;
+    Ok(stdout.trim().to_string())
+}
+
+/// Uninstall an app from the device using `hdc uninstall <bundle_name>`.
+#[tauri::command]
+async fn uninstall_app(device_id: String, bundle_name: String) -> Result<String, String> {
+    let stdout = run_hdc(vec![
+        "-t".into(), device_id,
+        "uninstall".into(), bundle_name,
+    ]).await?;
+    Ok(stdout.trim().to_string())
+}
+
+/// Background task: concurrently query `bm dump -n <bundle>` for up to 8 bundles
+/// at a time, extract `isSystemApp` from the JSON output, and emit
+/// `app-system-info` events so the frontend can update each app's `is_system`.
+async fn load_system_info(
+    app: tauri::AppHandle,
+    device_id: &str,
+    bundle_names: &[String],
+) {
+    use tokio::sync::Semaphore;
+    use std::sync::Arc;
+
+    let semaphore = Arc::new(Semaphore::new(8));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for bundle in bundle_names {
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let device_id = device_id.to_string();
+        let bundle = bundle.clone();
+        let app = app.clone();
+
+        join_set.spawn(async move {
+            let _permit = permit; // held until task completes, limits concurrency
+
+            let result = run_hdc(vec![
+                "-t".into(), device_id,
+                "shell".into(),
+                "bm".into(), "dump".into(), "-n".into(), bundle.clone(),
+            ]).await;
+
+            let is_system = match result {
+                Ok(stdout) => {
+                    // Look for "isSystemApp": true/false in the JSON output
+                    stdout.contains("\"isSystemApp\": true")
+                }
+                Err(_) => false,
+            };
+
+            let _ = app.emit("app-system-info", serde_json::json!({
+                "bundle_name": bundle,
+                "is_system": is_system,
+            }));
+        });
+    }
+
+    // Wait for all tasks to complete
+    while join_set.join_next().await.is_some() {}
+}
+
+/// Read /proc/<pid>/comm — returns the process image name (executable basename).
+#[cfg(unix)]
+fn read_proc_comm(pid: i32) -> Option<String> {
+    let path = format!("/proc/{pid}/comm");
+    let content = std::fs::read_to_string(&path).ok()?;
+    Some(content.trim().to_string())
+}
+
+/// A single PTY instance
+struct PtyInstance {
+    writer: Option<Box<dyn Write + Send>>,
+    pty: Option<Box<dyn portable_pty::MasterPty + Send>>,
+}
+
+/// Map of PTY instances keyed by unique ID
+struct PtyMap(HashMap<u32, PtyInstance>);
+
+/// SQLite-backed icon cache. Stores icon image blobs fetched from Huawei AppGallery API.
+struct IconCache {
+    conn: Connection,
+}
+
+/// Result of fetching icon info from the AppGallery API.
+struct ApiIconInfo {
+    icon_url: String,
+    app_name: String,
+}
+
+impl IconCache {
+    fn new(db_path: &std::path::Path) -> Result<Self, String> {
+        let conn = Connection::open(db_path)
+            .map_err(|e| format!("Failed to open icon cache DB: {e}"))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS icons (
+                bundle_name TEXT PRIMARY KEY,
+                icon_blob BLOB,
+                icon_mime TEXT NOT NULL DEFAULT '',
+                app_name TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );"
+        ).map_err(|e| format!("Failed to create icons table: {e}"))?;
+        Ok(Self { conn })
+    }
+
+    /// Get cached icon data URL for a bundle. Returns (data_url, app_name).
+    /// Returns empty string for data_url if not cached.
+    fn get(&self, bundle_name: &str) -> (String, String) {
+        let mut stmt = self.conn
+            .prepare("SELECT icon_blob, icon_mime, app_name FROM icons WHERE bundle_name = ?")
+            .unwrap();
+        let mut rows = stmt.query(rusqlite::params![bundle_name]).unwrap();
+        if let Some(row) = rows.next().unwrap() {
+            let blob: Option<Vec<u8>> = row.get(0).unwrap_or(None);
+            let mime: String = row.get(1).unwrap_or_default();
+            let app_name: String = row.get(2).unwrap_or_default();
+            if let Some(data) = blob {
+                if !data.is_empty() && !mime.is_empty() {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+                    return (format!("data:{};base64,{}", mime, b64), app_name);
+                }
+            }
+            // blob exists but is empty — negative cache entry
+            return (String::new(), String::new());
+        }
+        (String::new(), String::new())
+    }
+
+    /// Get raw cached icon blob for a bundle. Returns (blob, mime).
+    /// Returns None if not cached or empty (negative cache).
+    fn get_blob(&self, bundle_name: &str) -> Option<(Vec<u8>, String)> {
+        let mut stmt = self.conn
+            .prepare("SELECT icon_blob, icon_mime FROM icons WHERE bundle_name = ?")
+            .unwrap();
+        let mut rows = stmt.query(rusqlite::params![bundle_name]).unwrap();
+        if let Some(row) = rows.next().unwrap() {
+            let blob: Option<Vec<u8>> = row.get(0).unwrap_or(None);
+            let mime: String = row.get(1).unwrap_or_default();
+            if let Some(data) = blob {
+                if !data.is_empty() && !mime.is_empty() {
+                    return Some((data, mime));
+                }
+            }
+        }
+        None
+    }
+
+    /// Store an icon blob in the cache.
+    fn put(&self, bundle_name: &str, blob: Option<&[u8]>, mime: &str, app_name: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO icons (bundle_name, icon_blob, icon_mime, app_name, updated_at) VALUES (?, ?, ?, ?, ?)",
+            rusqlite::params![bundle_name, blob, mime, app_name, now],
+        ).ok();
+    }
+
+    /// Fetch icon info from Huawei AppGallery API for a single bundle.
+    /// Returns the icon URL and app name.
+    fn fetch_icon_info(bundle_name: &str) -> Option<ApiIconInfo> {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .build()
+            .new_agent();
+        let resp = agent
+            .post("https://web-drcn.hispace.dbankcloud.com/edge/webedge/appinfo")
+            .content_type("application/x-www-form-urlencoded")
+            .send_form([
+                ("appId", bundle_name),
+                ("countryCode", "CN"),
+                ("locale", "zh_CN"),
+                ("orderApp", "1"),
+                ("pkgName", bundle_name),
+            ]);
+        match resp {
+            Ok(mut response) => {
+                let body = response.body_mut().read_to_string().unwrap_or_default();
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+                    let icon = json.get("icon").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let name = json.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if icon.is_empty() {
+                        return None;
+                    }
+                    return Some(ApiIconInfo { icon_url: icon, app_name: name });
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Download an image from a URL and return (bytes, mime_type).
+    fn download_image(url: &str) -> Option<(Vec<u8>, String)> {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .build()
+            .new_agent();
+        let resp = agent.get(url).call();
+        match resp {
+            Ok(mut response) => {
+                let mime = response.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("image/webp")
+                    .to_string();
+                let bytes = response.body_mut().read_to_vec().unwrap_or_default();
+                if bytes.is_empty() {
+                    return None;
+                }
+                Some((bytes, mime))
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+/// Shell profile discovered on the host system.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ShellProfile {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// Persisted default shell configuration.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct DefaultShellConfig {
+    /// User-chosen default shell path. None = use platform default.
+    pub default_shell_path: Option<String>,
+}
+
+impl DefaultShellConfig {
+    fn dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+        let dir = app.path().app_data_dir()
+            .map_err(|e| format!("Failed to get app data dir: {e}"))?;
+        Ok(dir)
+    }
+
+    fn path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+        Ok(Self::dir(app)?.join("shell_config.json"))
+    }
+
+    fn load(app: &tauri::AppHandle) -> Self {
+        let path = match Self::path(app) {
+            Ok(p) => p,
+            Err(_) => return Self::default(),
+        };
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => return Self::default(),
+        };
+        serde_json::from_str(&content).unwrap_or_default()
+    }
+
+    fn save(&self, app: &tauri::AppHandle) -> Result<(), String> {
+        let dir = Self::dir(app)?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create config dir: {e}"))?;
+        let path = dir.join("shell_config.json");
+        let content = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize config: {e}"))?;
+        std::fs::write(&path, content)
+            .map_err(|e| format!("Failed to write config: {e}"))
+    }
+}
+
+/// Set the default shell path. Pass None to reset to platform default.
+#[tauri::command]
+async fn set_default_shell(app: tauri::AppHandle, path: Option<String>) -> Result<(), String> {
+    let mut config = DefaultShellConfig::load(&app);
+    config.default_shell_path = path;
+    config.save(&app)
+}
+
+/// Get the current default shell path (from saved config, or platform default).
+#[tauri::command]
+async fn get_default_shell(app: tauri::AppHandle) -> String {
+    let config = DefaultShellConfig::load(&app);
+    if let Some(path) = config.default_shell_path {
+        return path;
+    }
+    // Platform default fallback
+    #[cfg(unix)]
+    { "bash".to_string() }
+    #[cfg(windows)]
+    { "pwsh".to_string() }
+}
+
+/// List available shell profiles (VS Code style).
+///
+/// Linux/macOS: /etc/shells + $PATH scan for known shell names.
+/// Windows: $PATH scan + well-known paths for PowerShell/pwsh/cmd/Git Bash.
+#[tauri::command]
+async fn list_shells(app: tauri::AppHandle) -> Vec<ShellProfile> {
+    let mut shells: Vec<ShellProfile> = Vec::new();
+    // Deduplicate by realpath — symlinks to the same target are merged,
+    // but different binaries (e.g. /bin/bash vs /nix/store/.../bash) are kept.
+    let mut seen_real = std::collections::HashSet::new();
+
+    // Determine default: saved config > platform fallback
+    let config = DefaultShellConfig::load(&app);
+    let default_path = config.default_shell_path.unwrap_or_else(|| {
+        #[cfg(unix)]
+        { "bash".to_string() }
+        #[cfg(windows)]
+        { "pwsh".to_string() }
+    });
+
+    #[cfg(unix)]
+    {
+        // 1. Parse /etc/shells
+        if let Ok(content) = std::fs::read_to_string("/etc/shells") {
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if !std::path::Path::new(line).exists() {
+                    continue;
+                }
+                let real = std::fs::canonicalize(line)
+                    .ok()
+                    .and_then(|p| p.to_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| line.to_string());
+                if !seen_real.insert(real) {
+                    continue;
+                }
+                let name = std::path::Path::new(line)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(line)
+                    .to_string();
+                shells.push(ShellProfile {
+                    path: line.to_string(),
+                    name,
+                    is_default: false,
+                });
+            }
+        }
+
+        // 2. Scan $PATH for known shell names
+        const KNOWN_SHELLS: &[&str] = &[
+            "bash", "sh", "zsh", "fish", "dash", "csh", "tcsh", "ksh", "mksh",
+        ];
+        let path_var = std::env::var("PATH").unwrap_or_default();
+        let path_dirs: Vec<&str> = path_var.split(':').filter(|d| !d.is_empty()).collect();
+        for dir in &path_dirs {
+            for shell_name in KNOWN_SHELLS {
+                let full = format!("{}/{}", dir, shell_name);
+                if !std::path::Path::new(&full).exists() {
+                    continue;
+                }
+                let real = std::fs::canonicalize(&full)
+                    .ok()
+                    .and_then(|p| p.to_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| full.clone());
+                if !seen_real.insert(real) {
+                    continue;
+                }
+                shells.push(ShellProfile {
+                    path: full.clone(),
+                    name: shell_name.to_string(),
+                    is_default: false,
+                });
+            }
+        }
+
+        // Mark default: match by path first, then by name as fallback
+        if let Some(entry) = shells.iter_mut().find(|p| p.path == default_path) {
+            entry.is_default = true;
+        } else if let Some(entry) = shells.iter_mut().find(|p| p.name == default_path) {
+            entry.is_default = true;
+        }
+
+        // Sort: default first, then alphabetical by name
+        shells.sort_by(|a, b| {
+            b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name))
+        });
+    }
+
+    #[cfg(windows)]
+    {
+        // Well-known Windows shell paths
+        let well_known: Vec<(&str, &str)> = vec![
+            ("pwsh", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\pwsh.exe"),
+            ("powershell", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+            ("cmd", "C:\\Windows\\System32\\cmd.exe"),
+        ];
+        for (name, path) in &well_known {
+            if !std::path::Path::new(path).exists() {
+                continue;
+            }
+            let real = std::fs::canonicalize(path)
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| path.to_string());
+            if !seen_real.insert(real) {
+                continue;
+            }
+            shells.push(ShellProfile {
+                path: path.to_string(),
+                name: name.to_string(),
+                is_default: false,
+            });
+        }
+
+        // Scan $PATH for powershell, pwsh, cmd
+        const KNOWN_SHELLS: &[&str] = &["pwsh.exe", "powershell.exe", "cmd.exe"];
+        let path_var = std::env::var("PATH").unwrap_or_default();
+        let path_dirs: Vec<&str> = path_var.split(';').filter(|d| !d.is_empty()).collect();
+        for dir in &path_dirs {
+            for shell_name in KNOWN_SHELLS {
+                let full = format!("{}\\{}", dir, shell_name);
+                if !std::path::Path::new(&full).exists() {
+                    continue;
+                }
+                let real = std::fs::canonicalize(&full)
+                    .ok()
+                    .and_then(|p| p.to_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| full.clone());
+                if !seen_real.insert(real) {
+                    continue;
+                }
+                let display_name = shell_name.strip_suffix(".exe").unwrap_or(shell_name);
+                shells.push(ShellProfile {
+                    path: full.clone(),
+                    name: display_name.to_string(),
+                    is_default: false,
+                });
+            }
+        }
+
+        // Also check for Git Bash
+        let git_bash_paths = [
+            "C:\\Program Files\\Git\\bin\\bash.exe",
+            "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+            "C:\\Users\\All Users\\Git\\bin\\bash.exe",
+        ];
+        for path in &git_bash_paths {
+            if !std::path::Path::new(path).exists() {
+                continue;
+            }
+            let real = std::fs::canonicalize(path)
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| path.to_string());
+            if !seen_real.insert(real) {
+                continue;
+            }
+            shells.push(ShellProfile {
+                path: path.to_string(),
+                name: "Git Bash".to_string(),
+                is_default: false,
+            });
+        }
+
+        // Mark default: match by path first, then by name as fallback
+        if let Some(entry) = shells.iter_mut().find(|p| p.path == default_path) {
+            entry.is_default = true;
+        } else if let Some(entry) = shells.iter_mut().find(|p| p.name == default_path) {
+            entry.is_default = true;
+        }
+
+        // Sort: default first, then alphabetical
+        shells.sort_by(|a, b| {
+            b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name))
+        });
+    }
+
+    shells
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PtyOutputEvent {
+    id: u32,
+    data: String, // base64-encoded
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PtyExitEvent {
+    id: u32,
+}
+
+/// Spawn a PTY shell and bridge its I/O to the frontend via Tauri events.
+#[tauri::command]
+async fn spawn_pty(app: tauri::AppHandle, rows: u16, cols: u16, command: Option<String>) -> Result<u32, String> {
+    let pty_system = native_pty_system();
+
+    let pair = pty_system
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("Failed to create PTY: {e}"))?;
+
+    let mut cmd = if let Some(ref cmd_str) = command {
+        #[cfg(unix)]
+        {
+            // Parse command into program + args (Unix-style)
+            let parts: Vec<String> = shlex::split(cmd_str).unwrap_or_else(|| vec![cmd_str.to_string()]);
+            if parts.is_empty() {
+                return Err("Empty command".to_string());
+            }
+            let mut cb = CommandBuilder::new(&parts[0]);
+            if parts.len() > 1 {
+                cb.args(&parts[1..]);
+            }
+            cb
+        }
+        #[cfg(windows)]
+        {
+            // shlex treats backslashes as escapes, breaking Windows paths.
+            // Split on whitespace; paths with spaces should use forward slashes
+            // or be quoted in a way that simple whitespace splitting handles.
+            let parts: Vec<&str> = cmd_str.split_whitespace().collect();
+            if parts.is_empty() {
+                return Err("Empty command".to_string());
+            }
+            let mut cb = CommandBuilder::new(parts[0]);
+            if parts.len() > 1 {
+                cb.args(&parts[1..]);
+            }
+            cb
+        }
+    } else {
+        // Use saved default shell, or fall back to platform default
+        let config = DefaultShellConfig::load(&app);
+        let shell = if let Some(ref path) = config.default_shell_path {
+            path.clone()
+        } else {
+            // Platform default: bash on Linux, pwsh on Windows
+            #[cfg(unix)]
+            { "bash".to_string() }
+            #[cfg(windows)]
+            { "pwsh".to_string() }
+        };
+        CommandBuilder::new(&shell)
+    };
+    cmd.env("TERM", "xterm-256color");
+
+    #[cfg(unix)]
+    {
+        // Ensure system directories are in PATH so that user shell init scripts
+        // (e.g. .bashrc) can find commands like lesspipe that live in /usr/bin.
+        // In nix-shell --pure, /usr/bin is stripped from PATH.
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let system_paths = "/usr/local/bin:/usr/bin:/bin";
+        let needs_system = !existing_path.split(':').any(|p| p == "/usr/bin");
+        if needs_system {
+            let new_path = if existing_path.is_empty() {
+                system_paths.to_string()
+            } else {
+                format!("{}:{}", existing_path, system_paths)
+            };
+            cmd.env("PATH", new_path);
+        }
+    }
+
+    let _child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| format!("Failed to spawn shell: {e}"))?;
+
+    let reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| format!("Failed to clone PTY reader: {e}"))?;
+
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| format!("Failed to take PTY writer: {e}"))?;
+
+    // Allocate a unique ID for this PTY instance
+    let state = app.state::<Mutex<PtyMap>>();
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    let id = guard.0.keys().max().map_or(0, |k| k + 1);
+
+    // Forward PTY output to frontend via events using base64 encoding
+    let app_handle = app.clone();
+    let pty_id = id;
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
+                    let _ = app_handle.emit(
+                        "pty-output",
+                        PtyOutputEvent { id: pty_id, data: b64 },
+                    );
+                }
+            }
+        }
+        let _ = app_handle.emit("pty-exit", PtyExitEvent { id: pty_id });
+    });
+
+    // Store PTY instance in the map
+    guard.0.insert(
+        id,
+        PtyInstance {
+            writer: Some(writer),
+            pty: Some(pair.master),
+        },
+    );
+
+    Ok(id)
+}
+
+/// Write data to the PTY stdin.
+#[tauri::command]
+fn pty_write(app: tauri::AppHandle, id: u32, data: String) -> Result<(), String> {
+    let state = app.state::<Mutex<PtyMap>>();
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    let instance = guard.0.get_mut(&id).ok_or_else(|| format!("PTY instance not found: {id}"))?;
+    if let Some(w) = instance.writer.as_mut() {
+        w.write_all(data.as_bytes())
+            .map_err(|e| format!("PTY write error: {e}"))?;
+        w.flush().map_err(|e| format!("PTY flush error: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Resize the PTY.
+#[tauri::command]
+fn pty_resize(app: tauri::AppHandle, id: u32, rows: u16, cols: u16) -> Result<(), String> {
+    let state = app.state::<Mutex<PtyMap>>();
+    let guard = state.lock().map_err(|e| e.to_string())?;
+    let instance = guard.0.get(&id).ok_or_else(|| format!("PTY instance not found: {id}"))?;
+    if let Some(pty) = instance.pty.as_ref() {
+        pty.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("PTY resize error: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Get the foreground process image name for a PTY instance.
+#[cfg(unix)]
+#[tauri::command]
+fn get_pty_process_name(app: tauri::AppHandle, id: u32) -> Result<String, String> {
+    let state = app.state::<Mutex<PtyMap>>();
+    let guard = state.lock().map_err(|e| e.to_string())?;
+    let instance = guard.0.get(&id).ok_or_else(|| format!("PTY instance not found: {id}"))?;
+
+    let pty = instance.pty.as_ref().ok_or_else(|| "PTY master not available".to_string())?;
+
+    let fg_pid = pty
+        .process_group_leader()
+        .ok_or_else(|| "Failed to get foreground process group".to_string())?;
+
+    read_proc_comm(fg_pid).ok_or_else(|| format!("Failed to read process name for PID {fg_pid}"))
+}
+
+/// Get the foreground process image name for a PTY instance.
+/// On Windows, process group leader detection is not supported by portable-pty.
+#[cfg(windows)]
+#[tauri::command]
+fn get_pty_process_name(_app: tauri::AppHandle, _id: u32) -> Result<String, String> {
+    Err("Process name detection is not supported on Windows".to_string())
+}
+
+/// Kill a PTY instance by ID.
+#[tauri::command]
+fn kill_pty(app: tauri::AppHandle, id: u32) -> Result<(), String> {
+    let state = app.state::<Mutex<PtyMap>>();
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    if let Some(mut instance) = guard.0.remove(&id) {
+        instance.writer.take();
+        instance.pty.take();
+    } else {
+        return Err(format!("PTY instance not found: {id}"));
+    }
+    Ok(())
+}
+
+/// Result of fetching icons for a batch of bundle names.
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+struct IconResult {
+    bundle_name: String,
+    /// Whether the icon was found in the SQLite cache.
+    cached: bool,
+    app_name: String,
+}
+
+/// Check which bundle icons are cached and trigger background fetching for uncached ones.
+/// Cached icons are served via the /icon/<bundle> HTTP endpoint — no base64 needed.
+/// Uncached icons are fetched from Huawei AppGallery API in the background and
+/// emitted as `icon-loaded` events when ready.
+#[tauri::command]
+async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result<Vec<IconResult>, String> {
+    // First pass: check cache for all bundles (quick, only reads DB)
+    let cache = app.state::<Mutex<IconCache>>();
+    let (results, uncached) = {
+        let guard = cache.lock().map_err(|e| e.to_string())?;
+        let mut results: Vec<IconResult> = Vec::new();
+        let mut uncached: Vec<String> = Vec::new();
+        for bundle in &bundle_names {
+            let (_, app_name) = guard.get(bundle);
+            // get_blob checks if a real icon blob exists
+            let cached = guard.get_blob(bundle).is_some();
+            results.push(IconResult {
+                bundle_name: bundle.clone(),
+                cached,
+                app_name,
+            });
+            if !cached {
+                uncached.push(bundle.clone());
+            }
+        }
+        (results, uncached)
+    }; // guard dropped here
+
+    // Spawn background task for uncached icons
+    if !uncached.is_empty() {
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let batch_size = 5;
+            for chunk in uncached.chunks(batch_size) {
+                for bundle in chunk {
+                    let info = IconCache::fetch_icon_info(bundle);
+                    let (blob, mime, app_name) = match info {
+                        Some(info) => {
+                            let (bytes, mime) = match IconCache::download_image(&info.icon_url) {
+                                Some(r) => r,
+                                None => (Vec::new(), String::new()),
+                            };
+                            (bytes, mime, info.app_name)
+                        }
+                        None => (Vec::new(), String::new(), String::new()),
+                    };
+
+                    // Store in cache (both Tauri-managed and API-server-shared)
+                    let cache = app_bg.state::<Mutex<IconCache>>();
+                    if let Ok(guard) = cache.lock() {
+                        if !blob.is_empty() {
+                            guard.put(bundle, Some(blob.as_slice()), &mime, &app_name);
+                        } else {
+                            guard.put(bundle, None, "", &app_name);
+                        }
+                    }
+
+                    // Also update the API server's shared cache
+                    // (The Tauri-managed cache and API server cache are separate instances
+                    // pointing to the same DB file, but the API server needs its own
+                    // connection to serve the blob. Since both share the same SQLite DB,
+                    // the API server will see the updated row on next query.)
+
+                    // Emit event so frontend can update the icon URL with cache-busting param
+                    if !blob.is_empty() {
+                        let _ = app_bg.emit("icon-loaded", serde_json::json!({
+                            "bundle_name": bundle,
+                            "app_name": app_name,
+                        }));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+    }
+
+    Ok(results)
+}
+
+/// Resolve the tasks directory.
+///
+/// Search order:
+/// 1. Deployed tools directory (`app_data_dir/foxbox/tools/tasks`) — production
+/// 2. `<resource_dir>/tasks`   — production builds where tasks/ is bundled as a resource
+/// 3. Walk up from the exe directory looking for `tasks/` — handles `tauri dev`
+/// 4. `<cwd>/tasks` and `<cwd>/../tasks` — fallback
+fn resolve_tasks_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    // 0. Deployed tools directory
+    if let Some(data_dir) = dirs::data_dir() {
+        let deployed = data_dir.join("foxbox").join("tools").join("tasks");
+        if deployed.is_dir() {
+            return Ok(deployed);
+        }
+    }
+
+    // 1. Resource dir (bundled app)
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let tasks_path = resource_dir.join("tasks");
+        if tasks_path.is_dir() {
+            return Ok(tasks_path);
+        }
+    }
+
+    // 2. Walk up from the exe directory (handles `tauri dev` where exe is in
+    //    <project>/src-tauri/target/debug/).  Walk up to 12 ancestors.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(mut dir) = exe.parent() {
+            for _ in 0..12 {
+                let tasks_path = dir.join("tasks");
+                if tasks_path.is_dir() {
+                    return Ok(tasks_path);
+                }
+                dir = match dir.parent() {
+                    Some(p) => p,
+                    None => break,
+                };
+            }
+        }
+    }
+
+    // 3. Current working directory & its ancestors (up to 8 levels)
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut dir = cwd.as_path();
+        for _ in 0..8 {
+            let tasks_path = dir.join("tasks");
+            if tasks_path.is_dir() {
+                return Ok(tasks_path);
+            }
+            dir = match dir.parent() {
+                Some(p) => p,
+                None => break,
+            };
+        }
+    }
+
+    // 4. Try CARGO_MANIFEST_DIR (available during `tauri dev`)
+    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        let manifest_parent = std::path::Path::new(&manifest_dir).parent();
+        if let Some(parent) = manifest_parent {
+            let tasks_path = parent.join("tasks");
+            if tasks_path.is_dir() {
+                return Ok(tasks_path);
+            }
+        }
+    }
+
+    // 5. Try the app's resolved resource directory and its parent
+    //    (handles nix-shell scenarios where resource_dir may be a sandbox path)
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        if let Some(parent) = resource_dir.parent() {
+            let tasks_path = parent.join("tasks");
+            if tasks_path.is_dir() {
+                return Ok(tasks_path);
+            }
+        }
+    }
+
+    Err("Tasks directory not found (checked deployed dir, resource dir, exe ancestors, current dir, and CARGO_MANIFEST_DIR)".to_string())
+}
+
+/// Find the source `tasks/` and `bin/<platform>/` directories from bundled resources or dev tree.
+fn find_source_dirs(app: &tauri::AppHandle) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let mut tasks_dir = None;
+    let mut bin_dir = None;
+
+    // Helper: check if bin/<platform> exists under a parent directory
+    let try_bin = |parent: &std::path::Path| -> Option<std::path::PathBuf> {
+        let b = parent.join("bin").join(BIN_PLATFORM);
+        if b.is_dir() { Some(b) } else { None }
+    };
+
+    // Try resource dir first
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let t = resource_dir.join("tasks");
+        if t.is_dir() { tasks_dir = Some(t); }
+        bin_dir = try_bin(&resource_dir);
+    }
+
+    // Walk up from exe to find source dirs
+    if tasks_dir.is_none() || bin_dir.is_none() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(mut dir) = exe.parent() {
+                for _ in 0..12 {
+                    if tasks_dir.is_none() {
+                        let t = dir.join("tasks");
+                        if t.is_dir() { tasks_dir = Some(t); }
+                    }
+                    if bin_dir.is_none() {
+                        bin_dir = try_bin(dir);
+                    }
+                    if tasks_dir.is_some() && bin_dir.is_some() { break; }
+                    dir = match dir.parent() {
+                        Some(p) => p,
+                        None => break,
+                    };
+                }
+            }
+        }
+    }
+
+    // Try CARGO_MANIFEST_DIR
+    if tasks_dir.is_none() {
+        if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+            if let Some(parent) = std::path::Path::new(&manifest_dir).parent() {
+                let t = parent.join("tasks");
+                if t.is_dir() { tasks_dir = Some(t); }
+            }
+        }
+    }
+
+    // Try resource_dir parent
+    if tasks_dir.is_none() || bin_dir.is_none() {
+        if let Ok(resource_dir) = app.path().resource_dir() {
+            if let Some(parent) = resource_dir.parent() {
+                if tasks_dir.is_none() {
+                    let t = parent.join("tasks");
+                    if t.is_dir() { tasks_dir = Some(t); }
+                }
+                if bin_dir.is_none() {
+                    bin_dir = try_bin(parent);
+                }
+            }
+        }
+    }
+
+    (tasks_dir, bin_dir)
+}
+
+/// Deploy tasks/ and bin/<platform>/ from bundled resources to the user data directory.
+/// Only re-deploys when the app version is newer than the deployed version.
+/// Returns the deployed tools directory path.
+fn deploy_tools(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let data_dir = dirs::data_dir()
+        .ok_or_else(|| "Cannot determine user data directory".to_string())?;
+    let tools_dir = data_dir.join("foxbox").join("tools");
+    let version_file = tools_dir.join(".version");
+
+    // Check if we need to redeploy
+    // In debug builds, always redeploy so dev edits take effect
+    let needs_deploy = if cfg!(debug_assertions) {
+        true
+    } else if tools_dir.is_dir() {
+        let deployed_ver = std::fs::read_to_string(&version_file)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        deployed_ver != APP_VERSION
+    } else {
+        true
+    };
+
+    if !needs_deploy {
+        return Ok(tools_dir);
+    }
+
+    // Find source directories
+    let (src_tasks, src_bin) = find_source_dirs(app);
+
+    if src_tasks.is_none() && src_bin.is_none() {
+        // No sources found — if tools_dir already exists, keep it; otherwise error
+        if tools_dir.is_dir() {
+            return Ok(tools_dir);
+        }
+        return Err("No source tasks/ or bin/ directories found to deploy".to_string());
+    }
+
+    eprintln!("[FoxBox] Deploying tools for platform: {}", BIN_PLATFORM);
+
+    // Deploy: copy source to target
+    if let Some(ref src) = src_tasks {
+        let dst = tools_dir.join("tasks");
+        copy_dir_recursive(src, &dst)?;
+    }
+    if let Some(ref src) = src_bin {
+        // src already points to bin/<platform>, deploy to tools/bin/<platform>
+        let dst = tools_dir.join("bin").join(BIN_PLATFORM);
+        copy_dir_recursive(src, &dst)?;
+        // Ensure binaries are executable on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(entries) = std::fs::read_dir(&dst) {
+                for entry in entries.flatten() {
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_file() {
+                            let mut perms = meta.permissions();
+                            perms.set_mode(perms.mode() | 0o755);
+                            let _ = std::fs::set_permissions(entry.path(), perms);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Write version file
+    std::fs::create_dir_all(&tools_dir)
+        .map_err(|e| format!("Failed to create tools dir: {e}"))?;
+    std::fs::write(&version_file, APP_VERSION)
+        .map_err(|e| format!("Failed to write version file: {e}"))?;
+
+    Ok(tools_dir)
+}
+
+/// Recursively copy a directory, overwriting existing files.
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    if !dst.is_dir() {
+        std::fs::create_dir_all(dst)
+            .map_err(|e| format!("Failed to create dir {}: {e}", dst.display()))?;
+    }
+    // Directories to skip during deployment
+    const SKIP_DIRS: &[&str] = &["__pycache__", ".git", "node_modules"];
+    for entry in std::fs::read_dir(src).map_err(|e| format!("Failed to read dir {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("Failed to read entry: {e}"))?;
+        let src_path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        // Skip build artifacts, cache, and output directories
+        if src_path.is_dir() && (SKIP_DIRS.contains(&name.as_ref()) || name.ends_with("_output")) {
+            continue;
+        }
+        // Skip non-UTF-8 filenames (can happen with corrupted test output)
+        if name.contains('\u{fffd}') {
+            continue;
+        }
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("Failed to copy {} -> {}: {e}", src_path.display(), dst_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// List all discovered task templates from the tasks/ directory.
+/// Each subdirectory that contains a task.json is returned as a template.
+#[tauri::command]
+async fn list_task_templates(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let tasks_dir = resolve_tasks_dir(&app)?;
+    let mut templates: Vec<serde_json::Value> = Vec::new();
+
+    let entries = std::fs::read_dir(&tasks_dir)
+        .map_err(|e| format!("Failed to read tasks dir: {e}"))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read dir entry: {e}"))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let task_json_path = path.join("task.json");
+        if !task_json_path.exists() {
+            continue;
+        }
+        let id = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let content = std::fs::read_to_string(&task_json_path)
+            .map_err(|e| format!("Failed to read {}: {e}", task_json_path.display()))?;
+        let schema: serde_json::Value = serde_json::from_str(&content)
+            .map_err(|e| format!("Failed to parse {}: {e}", task_json_path.display()))?;
+
+        templates.push(serde_json::json!({
+            "id": id,
+            "path": path.to_string_lossy(),
+            "schema": schema,
+        }));
+    }
+
+    Ok(templates)
+}
+
+/// Read a file from within a task template directory.
+#[tauri::command]
+async fn read_task_entry(
+    app: tauri::AppHandle,
+    template_id: String,
+    file_path: String,
+) -> Result<String, String> {
+    let tasks_dir = resolve_tasks_dir(&app)?;
+    let full_path = tasks_dir.join(&template_id).join(&file_path);
+
+    // Basic path traversal check
+    let canonical_tasks = tasks_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed to canonicalize tasks dir: {e}"))?;
+    let canonical_file = full_path
+        .canonicalize()
+        .map_err(|e| format!("Failed to canonicalize file path: {e}"))?;
+    if !canonical_file.starts_with(&canonical_tasks) {
+        return Err("Path traversal not allowed".to_string());
+    }
+
+    std::fs::read_to_string(&canonical_file)
+        .map_err(|e| format!("Failed to read file: {e}"))
+}
+
+/// A running task: either an external child process or an embedded runtime.
+enum RunningTask {
+    External(std::process::Child),
+    Embedded(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+
+/// Running tasks map.
+struct TaskProcMap(HashMap<u64, RunningTask>);
+
+/// Per-task log file writers. Each entry holds an open file handle for appending task output.
+pub struct TaskLogWriters(pub Mutex<HashMap<u64, Arc<Mutex<std::fs::File>>>>);
+
+/// Write a line to the task's log file (if a writer is registered).
+pub fn write_task_log(app: &tauri::AppHandle, task_id: u64, stream: &str, line: &str) {
+    if let Some(log_writers) = app.try_state::<TaskLogWriters>() {
+        if let Ok(writers) = log_writers.0.lock() {
+            if let Some(writer_arc) = writers.get(&task_id) {
+                if let Ok(mut file) = writer_arc.lock() {
+                    let prefix = if stream == "stderr" { "[ERR] " } else { "[OUT] " };
+                    let _ = writeln!(file, "{prefix}{line}");
+                }
+            }
+        }
+    }
+}
+
+/// Tauri managed state: the API server port.
+struct ApiPort(u16);
+
+/// Tauri command: get the API server port.
+#[tauri::command]
+fn get_api_port(port: tauri::State<'_, ApiPort>) -> Result<u16, String> {
+    Ok(port.0)
+}
+
+/// Tauri command: send an action-click event to the task's WebSocket connection.
+#[tauri::command]
+fn click_task_action(
+    ws: tauri::State<'_, api_server::WsMap>,
+    task_id: u64,
+    action_id: String,
+) -> Result<(), String> {
+    let map = ws.0.lock().map_err(|e| e.to_string())?;
+    if let Some(tx) = map.get(&task_id) {
+        let msg = serde_json::json!({
+            "type": "action_click",
+            "action_id": action_id,
+        })
+        .to_string();
+        tx.send(msg).map_err(|e| format!("WebSocket send failed: {e}"))?;
+        Ok(())
+    } else {
+        Err(format!("No WebSocket connection for task {task_id}"))
+    }
+}
+
+/// Tauri command: open a directory in the system file manager.
+#[tauri::command]
+fn open_task_output_dir(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if !p.exists() {
+        std::fs::create_dir_all(p)
+            .map_err(|e| format!("Failed to create directory: {e}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(&path).spawn();
+    }
+    Ok(())
+}
+
+/// Resolve the command for a given runtime identifier.
+fn runtime_command(runtime: &str) -> Vec<&'static str> {
+    match runtime {
+        "quickjs" => vec!["qjs"],
+        "nodejs" => vec!["node"],
+        "bunjs" => vec!["bun"],
+        "python" => vec!["python3", "python"],
+        "lua" => vec!["lua5.3", "lua"],
+        "native" => vec![], // handled separately
+        _ => vec![],
+    }
+}
+
+/// Find the first available command from a list of candidates.
+fn find_command(candidates: &[&'static str]) -> Option<String> {
+    for cmd in candidates {
+        if which::which(cmd).is_ok() {
+            return Some(cmd.to_string());
+        }
+    }
+    None
+}
+
+/// Tauri command: run a task script from a template.
+/// Spawns the script as a child process with FOXBOX_API_PORT and FOXBOX_TASK_ID
+/// environment variables set. Monitors the process and emits task-status events
+/// when it exits.
+#[tauri::command]
+async fn run_task(
+    app: tauri::AppHandle,
+    task_id: u64,
+    template_id: String,
+    params: serde_json::Value,
+) -> Result<(), String> {
+    let tasks_dir = resolve_tasks_dir(&app)?;
+    let task_dir = tasks_dir.join(&template_id);
+    let task_json_path = task_dir.join("task.json");
+
+    let content = std::fs::read_to_string(&task_json_path)
+        .map_err(|e| format!("Failed to read task.json: {e}"))?;
+    let schema: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| format!("Failed to parse task.json: {e}"))?;
+
+    let runtime = schema["runtime"].as_str().unwrap_or("native").to_string();
+    let entry = schema["entry"].as_str().unwrap_or("").to_string();
+    let workdir = schema["workdir"].as_str().unwrap_or(".").to_string();
+    let env_obj = schema.get("env").and_then(|v| v.as_object()).cloned();
+
+    // ── Embedded runtimes (quickjs, lua) ──────────────────────────
+    if runtime == "quickjs" || runtime == "lua" {
+        let entry_path = task_dir.join(&entry);
+        let _workdir_path = if std::path::Path::new(&workdir).is_absolute() {
+            std::path::PathBuf::from(&workdir)
+        } else {
+            task_dir.join(&workdir)
+        };
+
+        // Resolve output dir for require_data_dir
+        let output_dir = app.path().app_data_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"))
+            .join("task_output")
+            .join(format!("{}", task_id));
+
+        let ctx = embedded::HostContext::new(app.clone(), task_id, output_dir);
+
+        // Store the cancellation token so stop_task can signal it
+        {
+            let proc_map = app.state::<Mutex<TaskProcMap>>();
+            let mut guard = proc_map.lock().map_err(|e| e.to_string())?;
+            guard.0.insert(task_id, RunningTask::Embedded(ctx.cancelled.clone()));
+        }
+
+        // Emit task-status: running
+        let _ = app.emit("task-status", serde_json::json!({
+            "task_id": task_id,
+            "status": "running",
+        }));
+
+        // Create a default log file for this task
+        {
+            let log_dir = app.path().app_data_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"))
+                .join("task_logs");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let log_path = log_dir.join(format!("{task_id}.log"));
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let lw = app.state::<TaskLogWriters>();
+                let mut writers = lw.0.lock().map_err(|e| e.to_string())?;
+                writers.insert(task_id, Arc::new(Mutex::new(file)));
+            }
+        }
+
+        let app_h = app.clone();
+        let tid = task_id;
+        let params_clone = params.clone();
+        std::thread::spawn(move || {
+            let result = if runtime == "lua" {
+                embedded::lua::run_lua_script(&ctx, &entry_path, &params_clone)
+            } else {
+                embedded::js::run_js_script(&ctx, &entry_path, &params_clone)
+            };
+
+            // Remove from task map
+            if let Ok(mut guard) = app_h.state::<Mutex<TaskProcMap>>().lock() {
+                guard.0.remove(&tid);
+            }
+
+            let status_str = match result {
+                Ok(()) => "completed",
+                Err(e) => {
+                    // Emit error as a log entry
+                    let _ = app_h.emit("task-log", serde_json::json!({
+                        "task_id": tid,
+                        "stream": "stderr",
+                        "data": &e,
+                    }));
+                    crate::write_task_log(&app_h, tid, "stderr", &e);
+                    "failed"
+                }
+            };
+            // Close log file handle
+            if let Some(lw) = app_h.try_state::<TaskLogWriters>() {
+                if let Ok(mut writers) = lw.0.lock() {
+                    writers.remove(&tid);
+                }
+            }
+            let _ = app_h.emit("task-status", serde_json::json!({
+                "task_id": tid,
+                "status": status_str,
+            }));
+        });
+
+        return Ok(());
+    }
+
+    // ── External runtimes (python, nodejs, bunjs, native) ─────────
+
+    // Build the command
+    let mut cmd = if runtime == "native" {
+        // For native runtime, the entry is the executable itself
+        let entry_path = task_dir.join(&entry);
+        let c = std::process::Command::new(&entry_path);
+        // Make native executables executable
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(metadata) = std::fs::metadata(&entry_path) {
+                let mut perms = metadata.permissions();
+                perms.set_mode(perms.mode() | 0o755);
+                let _ = std::fs::set_permissions(&entry_path, perms);
+            }
+        }
+        c
+    } else {
+        let candidates = runtime_command(&runtime);
+        let cmd_name = find_command(&candidates)
+            .ok_or_else(|| format!("Runtime '{}' not found in PATH", runtime))?;
+        let mut c = std::process::Command::new(&cmd_name);
+        c.arg(task_dir.join(&entry));
+        c
+    };
+
+    // Set working directory
+    let workdir_path = if std::path::Path::new(&workdir).is_absolute() {
+        std::path::PathBuf::from(&workdir)
+    } else {
+        task_dir.join(&workdir)
+    };
+    cmd.current_dir(&workdir_path);
+
+    // Set environment variables from schema
+    if let Some(env_map) = env_obj {
+        for (key, val) in env_map {
+            if let Some(val_str) = val.as_str() {
+                // Replace {{param_key}} placeholders with form values
+                let mut resolved = val_str.to_string();
+                if let Some(params_obj) = params.as_object() {
+                    for (pk, pv) in params_obj {
+                        let placeholder = format!("{{{{{}}}}}", pk);
+                        let replacement = match pv {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::Bool(b) => b.to_string(),
+                            _ => String::new(),
+                        };
+                        resolved = resolved.replace(&placeholder, &replacement);
+                    }
+                }
+                cmd.env(key, resolved);
+            }
+        }
+    }
+
+    // Set FoxBox-specific environment variables
+    let api_port = app.state::<ApiPort>();
+    cmd.env("FOXBOX_API_PORT", api_port.0.to_string());
+    cmd.env("FOXBOX_TASK_ID", task_id.to_string());
+
+    // Force unbuffered output for Python scripts (stdout is piped, not a TTY)
+    cmd.env("PYTHONUNBUFFERED", "1");
+
+    // Pass params as JSON via env var for scripts that want structured access
+    cmd.env("FOXBOX_TASK_PARAMS", params.to_string());
+
+    // Also pass each param as FOXBOX_PARAM_<KEY> for convenience
+    if let Some(params_obj) = params.as_object() {
+        for (key, val) in params_obj {
+            let env_key = format!("FOXBOX_PARAM_{}", key.to_uppercase().replace('-', "_"));
+            let val_str = match val {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => String::new(),
+            };
+            cmd.env(env_key, val_str);
+        }
+    }
+
+    // Capture stdout/stderr and pipe to task log events
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn()
+        .map_err(|e| format!("Failed to spawn task: {e}"))?;
+
+    // Take stdout/stderr before moving child into the map
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    // Store child process handle in the shared map
+    {
+        let proc_map = app.state::<Mutex<TaskProcMap>>();
+        let mut guard = proc_map.lock().map_err(|e| e.to_string())?;
+        guard.0.insert(task_id, RunningTask::External(child));
+    }
+
+    // Emit task-status: running
+    let _ = app.emit("task-status", serde_json::json!({
+        "task_id": task_id,
+        "status": "running",
+    }));
+
+    // Create a default log file for this task (before set_output is called)
+    {
+        let log_dir = app.path().app_data_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"))
+            .join("task_logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let log_path = log_dir.join(format!("{task_id}.log"));
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let lw = app.state::<TaskLogWriters>();
+            let mut writers = lw.0.lock().map_err(|e| e.to_string())?;
+            writers.insert(task_id, Arc::new(Mutex::new(file)));
+        }
+    }
+
+    // Forward stdout lines to task-log events and log file
+    if let Some(stdout) = stdout {
+        let app_h = app.clone();
+        let tid = task_id;
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let reader = std::io::BufReader::new(stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(text) => {
+                        let _ = app_h.emit("task-log", serde_json::json!({
+                            "task_id": tid,
+                            "stream": "stdout",
+                            "data": &text,
+                        }));
+                        write_task_log(&app_h, tid, "stdout", &text);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    // Forward stderr lines to task-log events and log file
+    if let Some(stderr) = stderr {
+        let app_h = app.clone();
+        let tid = task_id;
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let reader = std::io::BufReader::new(stderr);
+            for line in reader.lines() {
+                match line {
+                    Ok(text) => {
+                        let _ = app_h.emit("task-log", serde_json::json!({
+                            "task_id": tid,
+                            "stream": "stderr",
+                            "data": &text,
+                        }));
+                        write_task_log(&app_h, tid, "stderr", &text);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    // Monitor process exit: periodically check if the child has exited.
+    // We use try_wait through the shared TaskProcMap.
+    let app_h = app.clone();
+    let tid = task_id;
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let exit_status = {
+                // Try to check the child status without blocking
+                let state_ref = app_h.state::<Mutex<TaskProcMap>>();
+                let mut proc_map = match state_ref.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                match proc_map.0.get_mut(&tid) {
+                    Some(RunningTask::External(child)) => match child.try_wait() {
+                        Ok(Some(status)) => Some(status.success()),
+                        Ok(None) => None, // still running
+                        Err(_) => Some(false),
+                    },
+                    Some(RunningTask::Embedded(_)) => None, // embedded tasks handle their own exit
+                    None => break, // task was removed (killed)
+                }
+            };
+
+            match exit_status {
+                Some(success) => {
+                    // Remove from map and emit status
+                    {
+                        let state_ref = app_h.state::<Mutex<TaskProcMap>>();
+                        let mut proc_map = match state_ref.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        proc_map.0.remove(&tid);
+                    }
+                    // Close log file handle
+                    if let Some(lw) = app_h.try_state::<TaskLogWriters>() {
+                        if let Ok(mut writers) = lw.0.lock() {
+                            writers.remove(&tid);
+                        }
+                    }
+                    let status_str = if success { "completed" } else { "failed" };
+                    let _ = app_h.emit("task-status", serde_json::json!({
+                        "task_id": tid,
+                        "status": status_str,
+                    }));
+                    break;
+                }
+                None => continue, // still running
+            }
+        }
+    });
+
+    Ok(())
+}
+
+/// Tauri command: stop a running task.
+#[tauri::command]
+fn stop_task(app: tauri::AppHandle, task_id: u64) -> Result<(), String> {
+    let proc_map = app.state::<Mutex<TaskProcMap>>();
+    let mut guard = proc_map.lock().map_err(|e| e.to_string())?;
+    if let Some(task) = guard.0.remove(&task_id) {
+        match task {
+            RunningTask::External(mut child) => {
+                let _ = child.kill();
+                let _ = child.wait(); // reap zombie
+            }
+            RunningTask::Embedded(cancelled) => {
+                // Signal the embedded runtime to stop
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        drop(guard); // release lock before emitting
+        let _ = app.emit("task-status", serde_json::json!({
+            "task_id": task_id,
+            "status": "stopped",
+        }));
+        Ok(())
+    } else {
+        Err(format!("No running process for task {task_id}"))
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Mutex::new(PtyMap(HashMap::new())))
+        .manage(Mutex::new(TaskProcMap(HashMap::new())))
+        .manage(TaskLogWriters(Mutex::new(HashMap::new())))
+        .invoke_handler(tauri::generate_handler![
+            list_devices,
+            get_device_info,
+            list_apps,
+            launch_app,
+            uninstall_app,
+            run_hdc_shell,
+            spawn_pty,
+            list_shells,
+            set_default_shell,
+            get_default_shell,
+            pty_write,
+            pty_resize,
+            kill_pty,
+            get_pty_process_name,
+            fetch_icons,
+            list_task_templates,
+            read_task_entry,
+            get_api_port,
+            click_task_action,
+            open_task_output_dir,
+            run_task,
+            stop_task,
+        ])
+        .setup(|app| {
+            // Deploy tools (tasks/, bin/) to user data directory
+            let tools_result = deploy_tools(app.handle());
+            if let Err(e) = &tools_result {
+                eprintln!("[FoxBox] Warning: tool deployment failed: {e}");
+            }
+
+            // Initialize icon cache database
+            let app_data_dir = app.path().app_data_dir()
+                .map_err(|e| format!("Failed to get app data dir: {e}"))?;
+            std::fs::create_dir_all(&app_data_dir)
+                .map_err(|e| format!("Failed to create app data dir: {e}"))?;
+            let db_path = app_data_dir.join("icon_cache.db");
+            let icon_cache = IconCache::new(&db_path)
+                .map_err(|e| format!("Failed to initialize icon cache: {e}"))?;
+            app.manage(Mutex::new(icon_cache));
+
+            // Start the task API server (share icon cache for /icon/ endpoint)
+            let ws_map = Arc::new(Mutex::new(HashMap::new()));
+            let ws_map_clone = ws_map.clone();
+            let app_handle_for_server = app.handle().clone();
+            let icon_cache_for_server = Arc::new(Mutex::new(
+                IconCache::new(&db_path)
+                    .map_err(|e| format!("Failed to init icon cache for API: {e}"))?
+            ));
+
+            let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+
+            tauri::async_runtime::spawn(async move {
+                let port = api_server::start(app_handle_for_server, ws_map_clone, icon_cache_for_server).await;
+                let _ = port_tx.send(port);
+            });
+
+            let api_port = port_rx
+                .recv()
+                .map_err(|e| format!("API server startup failed: {e}"))?;
+
+            app.manage(ApiPort(api_port));
+            app.manage(api_server::WsMap(ws_map));
+
+            // Initialize task process map
+            // (already managed above via .manage())
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

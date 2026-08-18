@@ -1,0 +1,658 @@
+/* Main layout grid */
+.app-layout {
+  display: grid;
+  grid-template-columns: 260px 1fr 280px;
+  grid-template-rows: 48px 1fr auto 24px;
+  grid-template-areas:
+    "header header header"
+    "left center right"
+    "left bottom right"
+    "status status status";
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+/* Header */
+.app-header {
+  grid-area: header;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px;
+  background: var(--bg-header);
+  border-bottom: 1px solid var(--border);
+  -webkit-app-region: drag;
+}
+
+.app-header .header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  -webkit-app-region: no-drag;
+}
+
+.app-header .header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  -webkit-app-region: no-drag;
+}
+
+/* Left panel */
+.left-panel {
+  grid-area: left;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border);
+  overflow: hidden;
+}
+
+/* Center panel */
+.center-panel {
+  grid-area: center;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-primary);
+  overflow: hidden;
+}
+
+
+/* Right panel */
+.right-panel {
+  grid-area: right;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border);
+  overflow: hidden;
+}
+
+/* Bottom panel */
+.bottom-panel {
+  grid-area: bottom;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+  padding-top: 0;
+}
+
+.bottom-panel.expanded {
+  /* Height set dynamically via inline style */
+}
+
+.bottom-panel.collapsed {
+  height: auto !important;
+  min-height: 0;
+}
+
+.bottom-panel.resizing {
+  transition: none;
+}
+
+/* Panel header */
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.panel-header h3 {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-secondary);
+}
+
+.panel-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+}
+
+/* Tab bar */
+.tab-bar {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.tab-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 16px;
+  align-self: stretch;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  transition: all var(--transition-fast);
+  font-family: var(--font-sans);
+}
+
+.tab-bar button:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.tab-bar button.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  background: var(--bg-surface-light);
+}
+
+.tab-bar .btn-icon {
+  align-self: center;
+  border-bottom: none;
+  padding: 0;
+  width: 24px;
+  height: 24px;
+}
+
+.tab-content {
+  flex: 1;
+  overflow: auto;
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+  padding: 8px;
+}
+
+/* Terminal tab needs overflow hidden and no padding on the tab-content */
+.tab-content.term-content {
+  overflow: hidden;
+  padding: 0;
+}
+
+/* Empty state */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: var(--text-muted);
+  font-size: 13px;
+  gap: 8px;
+  padding: 20px;
+  text-align: center;
+}
+
+.empty-state .icon {
+  opacity: 0.5;
+}
+
+/* Terminal instances container — padding around TTY area only,
+   using the same background as the terminal so padding is invisible */
+.term-instances {
+  flex: 1;
+  flex-basis: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+  padding: 4px;
+  background: var(--bg-surface);
+}
+
+/* Terminal area — VSCode-style layout: content left, sidebar right */
+.term-area {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* Vertical tab sidebar (right side) */
+.term-sidebar {
+  display: flex;
+  flex-direction: column;
+  width: 120px;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.term-tab {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-left: 2px solid transparent;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  min-height: 28px;
+  transition: all var(--transition-fast);
+}
+
+.term-tab:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.term-tab.active {
+  color: var(--accent);
+  border-left-color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.term-tab-label {
+  flex: 1;
+  font-size: 13px;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.term-tab .close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  font-size: 8px;
+  color: var(--text-muted);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+  line-height: 1;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity var(--transition-fast);
+}
+
+.term-tab:hover .close-btn {
+  opacity: 1;
+}
+
+.term-tab .close-btn:hover {
+  color: var(--error);
+  background: var(--error-dim);
+}
+
+/* Terminal empty state */
+.term-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  color: var(--text-muted);
+  font-size: 12px;
+  background: var(--bg-surface);
+}
+
+/* Terminal container */
+.terminal-container {
+  flex: 1;
+  padding: 0;
+  overflow: hidden;
+  height: 100%;
+  width: 100%;
+  background: var(--bg-surface);
+}
+
+.terminal-container .xterm {
+  height: 100%;
+  padding: 0 !important;
+}
+
+.terminal-container .xterm-viewport {
+  overflow-y: scroll !important;
+  overflow-x: hidden !important;
+}
+
+.terminal-container .xterm-viewport::-webkit-scrollbar {
+  width: 6px;
+}
+
+.terminal-container .xterm-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.terminal-container .xterm-viewport::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 3px;
+}
+
+.terminal-container .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+.terminal-container .xterm-scroll-area {
+  overflow-x: hidden !important;
+}
+
+.terminal-container .xterm-screen {
+  height: 100% !important;
+}
+
+.terminal-wrapper {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  background: var(--bg-surface);
+}
+
+/* Version */
+.version {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+/* Device info */
+.device-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.device-info .device-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.device-info .device-id {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+/* Task info */
+.task-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.task-info .task-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.task-info .task-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* App list header */
+.app-list-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.app-list-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.app-list-title h3 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.app-count {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.app-list-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.filter-group {
+  display: flex;
+  gap: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.filter-btn {
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-surface-light);
+  border: none;
+  border-right: 1px solid var(--border);
+  cursor: pointer;
+  transition: all var(--transition-fast);
+  font-family: var(--font-sans);
+}
+
+.filter-btn:last-child {
+  border-right: none;
+}
+
+.filter-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.filter-btn.active {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+/* App list body */
+.app-list-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  min-height: 0;
+}
+
+.app-list-loading,
+.app-list-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: var(--text-muted);
+  font-size: 13px;
+  gap: 8px;
+}
+
+.app-list-empty .icon {
+  font-size: 32px;
+  opacity: 0.5;
+}
+
+/* App grid */
+.app-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 6px;
+}
+
+.app-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-light);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: all var(--transition-fast);
+  min-width: 0;
+}
+
+.app-card:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-light);
+}
+
+
+
+.app-icon {
+  font-size: 20px;
+  flex-shrink: 0;
+  width: 48px;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.app-icon-img {
+  width: 48px;
+  height: 48px;
+  object-fit: cover;
+  /* border-radius not needed — container clips via overflow:hidden */
+}
+
+.app-icon-fallback {
+  /* size handled by Icon component */
+  /* border-radius not needed — container clips via overflow:hidden */
+}
+
+/* When using fallback icon, background is in the SVG itself */
+
+/* Subtle filter for consistent visual depth */
+.app-icon-img,
+.app-icon-fallback {
+  filter: var(--icon-drop-shadow);
+  transition: filter var(--transition-fast);
+}
+
+/* Darken icon on hover so the launch button is visible */
+.app-icon:hover .app-icon-img,
+.app-icon:hover .app-icon-fallback {
+  filter: brightness(var(--icon-brightness-hover)) var(--icon-drop-shadow);
+}
+
+.app-details {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.app-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-bundle {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.app-badge.launchable {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.app-badge.system {
+  background: var(--warning-dim);
+  color: var(--warning);
+}
+
+/* Resize handle */
+.resize-handle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+  cursor: ns-resize;
+  background: transparent;
+  transition: background var(--transition-fast);
+  border: none;
+  padding: 0;
+  outline: none;
+  z-index: 10;
+}
+
+.resize-handle:hover,
+.resize-handle:active {
+  background: var(--accent);
+}
+
+/* Tab pane */
+.tab-pane {
+  display: none;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  min-width: 0;
+  min-height: 0;
+}
+
+.tab-pane.visible {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Status bar */
+.status-bar {
+  grid-area: status;
+}

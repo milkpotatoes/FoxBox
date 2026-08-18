@@ -1,0 +1,58 @@
+{
+  "name": "{verified_user} 快照启动稳定性验证",
+  "description": "验证应用的快照启动缓存（ark_startup_cache）生成和读取稳定性，自动检测异常退出并拉取故障日志",
+  "runtime": "python",
+  "entry": "main.py",
+  "workdir": ".",
+  "env": {
+    "PYTHONIOENCODING": "utf-8"
+  },
+  "params": [
+    {
+      "key": "device_id",
+      "label": "设备",
+      "type": "device",
+      "required": true,
+      "description": "从设备列表中选择目标设备"
+    },
+    {
+      "key": "pkg_name",
+      "label": "应用",
+      "type": "app",
+      "required": true,
+      "description": "从应用列表中选择要测试的应用"
+    },
+    {
+      "key": "iterations",
+      "label": "迭代次数/时间",
+      "type": "string",
+      "required": false,
+      "description": "纯数字为迭代次数，数字+h/m为测试时长（如 10, 2h, 30m）",
+      "default": "10"
+    },
+    {
+      "key": "serialize_count",
+      "label": "序列化次数",
+      "type": "number",
+      "required": false,
+      "description": "单次测试中序列化测试次数，0表示仅在必要时生成",
+      "default": 1
+    },
+    {
+      "key": "deserialize_count",
+      "label": "反序列化次数",
+      "type": "number",
+      "required": false,
+      "description": "单次测试中反序列化测试次数",
+      "default": 1
+    },
+    {
+      "key": "force_persist",
+      "label": "强制启用持久化",
+      "type": "boolean",
+      "required": false,
+      "description": "当应用未启用持久化特性时，通过创建文件夹方式强制启用",
+      "default": false
+    }
+  ]
+}

@@ -1,0 +1,241 @@
+/* Terminal monospace font — CaskaydiaCove Nerd Font Mono (Cascadia Code + Nerd Font icons) */
+@font-face {
+  font-family: 'CaskaydiaCove NFM';
+  src: url('/fonts/CaskaydiaCoveNFM-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'CaskaydiaCove NFM';
+  src: url('/fonts/CaskaydiaCoveNFM-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'CaskaydiaCove NFM';
+  src: url('/fonts/CaskaydiaCoveNFM-Italic.woff2') format('woff2');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'CaskaydiaCove NFM';
+  src: url('/fonts/CaskaydiaCoveNFM-BoldItalic.woff2') format('woff2');
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+:root,
+[data-theme="dark"] {
+  /* VSCode Dark+ inspired palette */
+  --bg-primary: #1e1e1e;       /* Editor background */
+  --bg-surface: #252526;       /* Side bar background */
+  --bg-surface-light: #2d2d2d; /* Activity bar / list background */
+  --bg-surface-hover: #37373d; /* List hover */
+  --bg-header: #181818;        /* Title bar / status bar top */
+
+  --border: #3c3c3c;
+  --border-light: #4f4f4f;
+
+  --text-primary: #cccccc;
+  --text-secondary: #9c9c9c;
+  --text-muted: #6a6a6a;
+
+  --accent: #0078d4;           /* VSCode blue */
+  --accent-hover: #1a8fe8;
+  --accent-dim: rgba(0, 120, 212, 0.15);
+
+  --success: #4ec9b0;
+  --success-dim: rgba(78, 201, 176, 0.15);
+  --warning: #dcdcaa;
+  --warning-dim: rgba(220, 220, 170, 0.15);
+  --error: #f44747;
+  --error-dim: rgba(244, 71, 71, 0.15);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.5);
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.12);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.2);
+  --icon-overlay-hover: rgba(0, 0, 0, 0.15);
+  --icon-brightness-hover: 0.55;
+  --icon-drop-shadow: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.12));
+  --badge-bg: var(--border-light);
+  --badge-color: var(--text-muted);
+
+  --dropdown-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+  --popup-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+}
+
+/* Shared tokens — not theme-dependent */
+:root {
+  --font-sans: "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "CaskaydiaCove NFM", monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --transition-fast: 0.15s ease;
+  --transition-normal: 0.25s ease;
+}
+
+[data-theme="light"] {
+  /* VSCode Light+ inspired palette */
+  --bg-primary: #ffffff;       /* Editor background */
+  --bg-surface: #f3f3f3;       /* Side bar background */
+  --bg-surface-light: #f5f5f5; /* Activity bar / list background */
+  --bg-surface-hover: #d4d4d4; /* List hover */
+  --bg-header: #dddddd;        /* Title bar / status bar top */
+
+  --border: #d5d5d5;
+  --border-light: #b8b8b8;
+
+  --text-primary: #333333;
+  --text-secondary: #616161;
+  --text-muted: #999999;
+
+  --accent: #0078d4;           /* VSCode blue */
+  --accent-hover: #006abc;
+  --accent-dim: rgba(0, 120, 212, 0.1);
+
+  --success: #388a34;
+  --success-dim: rgba(56, 138, 52, 0.1);
+  --warning: #bf8803;
+  --warning-dim: rgba(191, 136, 3, 0.1);
+  --error: #d32f2f;
+  --error-dim: rgba(211, 47, 47, 0.1);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.1);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.12);
+
+  --scrollbar-thumb: rgba(0, 0, 0, 0.15);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.25);
+  --icon-overlay-hover: rgba(0, 0, 0, 0.08);
+  --icon-brightness-hover: 0.75;
+  --icon-drop-shadow: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.06));
+  --badge-bg: #e0e0e0;
+  --badge-color: #555555;
+
+  --dropdown-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  --popup-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+}
+
+/* Reset */
+*,
+*::before,
+*::after {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+html, body, #app {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  background-color: var(--bg-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-light);
+}
+
+/* Selection */
+::selection {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+/* Focus */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Allow text selection in editable elements */
+input,
+textarea,
+[contenteditable="true"],
+.selectable {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* Material Symbols base */
+.material-symbols-outlined {
+  font-family: 'Material Symbols Outlined Variable';
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+  vertical-align: middle;
+  line-height: 1;
+}
+
+/* Material Symbols style presets — !important to override Icon component's inline font-variation-settings */
+
+/* Fill */
+.material-symbols-filled {
+  font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 24 !important;
+}
+
+/* Weight */
+.material-symbols-thin {
+  font-variation-settings: 'FILL' 0, 'wght' 100, 'GRAD' 0, 'opsz' 24 !important;
+}
+.material-symbols-light {
+  font-variation-settings: 'FILL' 0, 'wght' 300, 'GRAD' 0, 'opsz' 24 !important;
+}
+.material-symbols-bold {
+  font-variation-settings: 'FILL' 0, 'wght' 700, 'GRAD' 0, 'opsz' 24 !important;
+}
+
+/* Grade */
+.material-symbols-grade-200 {
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 200, 'opsz' 24 !important;
+}
+.material-symbols-grade-negative {
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' -25, 'opsz' 24 !important;
+}
+
+/* Combinations */
+.material-symbols-filled-bold {
+  font-variation-settings: 'FILL' 1, 'wght' 700, 'GRAD' 0, 'opsz' 24 !important;
+}
+.material-symbols-filled-grade-200 {
+  font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 200, 'opsz' 24 !important;
+}
+
+/* Utility */
+.text-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
