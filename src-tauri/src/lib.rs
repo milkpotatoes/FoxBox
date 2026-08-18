@@ -84,6 +84,13 @@ fn hdc_command(args: &[&str]) -> std::process::Command {
     let hdc_path = resolve_hdc().unwrap_or_else(|| "hdc".to_string());
     let mut cmd = std::process::Command::new(&hdc_path);
     cmd.args(args);
+    #[cfg(windows)]
+    {
+        // Prevent a console window from flashing on screen
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     #[cfg(unix)]
     {
         // If hdc lives in a directory that also contains libusb_shared.so,
