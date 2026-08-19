@@ -1901,21 +1901,47 @@ async fn run_task(
         }
     }
 
-    // Inject bundled hdc into task environment
-    let hdc_path = resolve_hdc();
-    if let Some(ref hdc) = hdc_path {
-        // Pass the full hdc path so scripts can use it directly
-        cmd.env("FOXBOX_HDC_PATH", hdc.clone());
-        // Also inject the directory into PATH so subprocess can find "hdc"
-        if let Some(hdc_dir) = std::path::Path::new(hdc).parent() {
-            let existing_path = std::env::var("PATH").unwrap_or_default();
-            let new_path = if existing_path.is_empty() {
-                hdc_dir.to_string_lossy().to_string()
-            } else {
-                format!("{}{}{}", hdc_dir.to_string_lossy(), if cfg!(windows) { ';' } else { ':' }, existing_path)
-            };
-            cmd.env("PATH", new_path);
+    // Inject bundled hdc directories into PATH so tasks can find hdc
+    // even when it's not in the system PATH.
+    let mut hdc_dirs: Vec<std::path::PathBuf> = Vec::new();
+
+    // 1. Deployed tools directory (app_data_dir/tools/bin/<platform>)
+    if let Some(data_dir) = dirs::data_dir() {
+        let deployed = data_dir.join("com.milkp.foxbox").join("tools").join("bin").join(BIN_PLATFORM);
+        if deployed.is_dir() {
+            hdc_dirs.push(deployed);
         }
+    }
+    // 2. Bundled bin directory (walk up from exe)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(mut dir) = exe.parent() {
+            for _ in 0..12 {
+                let candidate = dir.join("bin").join(BIN_PLATFORM);
+                if candidate.is_dir() {
+                    hdc_dirs.push(candidate);
+                    break;
+                }
+                dir = match dir.parent() {
+                    Some(p) => p,
+                    None => break,
+                };
+            }
+        }
+    }
+
+    if !hdc_dirs.is_empty() {
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let extra: String = hdc_dirs.iter()
+            .map(|d| d.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(&sep.to_string());
+        let new_path = if existing_path.is_empty() {
+            extra
+        } else {
+            format!("{}{}{}", extra, sep, existing_path)
+        };
+        cmd.env("PATH", new_path);
     }
 
     // Set FoxBox-specific environment variables

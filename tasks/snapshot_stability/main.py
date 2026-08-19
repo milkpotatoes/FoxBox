@@ -59,12 +59,9 @@ def set_output(path: str):
 
 # ── HDC helpers ──────────────────────────────────────────────────
 
-# Resolve hdc binary: prefer FOXBOX_HDC_PATH env var, then PATH lookup
-_HDC_BIN = os.environ.get("FOXBOX_HDC_PATH", "hdc")
-
 def run_hdc(device_id: str, args: list, timeout: int = 120) -> tuple:
     """Run an hdc command and return (returncode, stdout, stderr)."""
-    full_args = [_HDC_BIN, "-t", device_id] + args
+    full_args = ["hdc", "-t", device_id] + args
     try:
         result = subprocess.run(
             full_args,
@@ -81,7 +78,7 @@ def run_hdc(device_id: str, args: list, timeout: int = 120) -> tuple:
 
 async def run_hdc_async(device_id: str, args: list, timeout: int = 120) -> tuple:
     """Run an hdc command asynchronously."""
-    full_args = [_HDC_BIN, "-t", device_id] + args
+    full_args = ["hdc", "-t", device_id] + args
     try:
         proc = await asyncio.create_subprocess_exec(
             *full_args,
@@ -98,7 +95,7 @@ async def run_hdc_async(device_id: str, args: list, timeout: int = 120) -> tuple
 
 def run_hdc_file_recv(device_id: str, remote_path: str, local_path: str) -> tuple:
     """Run `hdc -t <device_id> file recv <remote> <local>`."""
-    full_args = [_HDC_BIN, "-t", device_id, "file", "recv", remote_path, local_path]
+    full_args = ["hdc", "-t", device_id, "file", "recv", remote_path, local_path]
     try:
         result = subprocess.run(
             full_args,
