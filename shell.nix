@@ -31,6 +31,7 @@ pkgs.mkShell {
     pkg-config
     cmake
     ninja
+    sccache
 
     # Misc
     curl
@@ -43,6 +44,8 @@ pkgs.mkShell {
 
   RUSTUP_HOME = "${toString ./.cache/rustup}";
   CARGO_HOME = "${toString ./.cache/cargo}";
+
+  RUSTC_WRAPPER = "sccache";
 
   # NOTE: AppImage bundling (linuxdeploy) does not work on NixOS due to non-FHS layout.
   # Use the Podman container for builds instead: ./scripts/podman-build.sh
