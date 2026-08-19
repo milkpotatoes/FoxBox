@@ -499,6 +499,46 @@ impl IconCache {
         Ok(Self { conn })
     }
 
+    /// Merge rows from a bundled seed database into this cache.
+    /// Only inserts rows that don't already exist (INSERT OR IGNORE),
+    /// preserving user-fetched data and negative cache entries.
+    fn merge_from(&self, seed_path: &std::path::Path) -> Result<(), String> {
+        if !seed_path.is_file() {
+            return Ok(());
+        }
+        let seed_conn = Connection::open(seed_path)
+            .map_err(|e| format!("Failed to open seed DB: {e}"))?;
+        let mut stmt = seed_conn
+            .prepare("SELECT bundle_name, icon_blob, icon_mime, app_name, updated_at FROM icons")
+            .map_err(|e| format!("Failed to query seed DB: {e}"))?;
+        let rows: Vec<(String, Option<Vec<u8>>, String, String, i64)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to read seed DB: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let tx = self.conn.unchecked_transaction()
+            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+        for (bundle_name, icon_blob, icon_mime, app_name, updated_at) in &rows {
+            tx.execute(
+                "INSERT OR IGNORE INTO icons (bundle_name, icon_blob, icon_mime, app_name, updated_at) VALUES (?, ?, ?, ?, ?)",
+                rusqlite::params![bundle_name, icon_blob, icon_mime, app_name, updated_at],
+            ).ok();
+        }
+        tx.commit().map_err(|e| format!("Failed to commit seed merge: {e}"))?;
+
+        eprintln!("[FoxBox] Merged {} icon entries from seed database", rows.len());
+        Ok(())
+    }
+
     /// Get cached icon data URL for a bundle. Returns (data_url, app_name).
     /// Returns empty string for data_url if not cached.
     fn get(&self, bundle_name: &str) -> (String, String) {
@@ -1251,6 +1291,29 @@ fn resolve_tasks_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Strin
 }
 
 /// Find the source `tasks/` and `bin/<platform>/` directories from bundled resources or dev tree.
+/// Find the bundled seed icon database.
+fn find_seed_db(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    // 1. Resource dir (bundled in production builds)
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let p = resource_dir.join("icon_cache.db");
+        if p.is_file() { return Some(p); }
+    }
+    // 2. Walk up from exe
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(mut dir) = exe.parent() {
+            for _ in 0..12 {
+                let p = dir.join("icon_cache.db");
+                if p.is_file() { return Some(p); }
+                dir = match dir.parent() {
+                    Some(p) => p,
+                    None => break,
+                };
+            }
+        }
+    }
+    None
+}
+
 fn find_source_dirs(app: &tauri::AppHandle) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
     let mut tasks_dir = None;
     let mut bin_dir = None;
@@ -2013,6 +2076,24 @@ pub fn run() {
             let db_path = app_data_dir.join("icon_cache.db");
             let icon_cache = IconCache::new(&db_path)
                 .map_err(|e| format!("Failed to initialize icon cache: {e}"))?;
+
+            // Merge bundled seed database (if any) into the user's cache
+            let db_version = app_data_dir.join("icon_cache.db.version");
+            let seed_needs_merge = if db_path.is_file() {
+                let current_ver = std::fs::read_to_string(&db_version)
+                    .unwrap_or_default().trim().to_string();
+                current_ver != APP_VERSION
+            } else {
+                true
+            };
+            if seed_needs_merge {
+                if let Some(seed_path) = find_seed_db(app.handle()) {
+                    if let Err(e) = icon_cache.merge_from(&seed_path) {
+                        eprintln!("[FoxBox] Warning: seed DB merge failed: {e}");
+                    }
+                }
+                let _ = std::fs::write(&db_version, APP_VERSION);
+            }
             app.manage(Mutex::new(icon_cache));
 
             // Start the task API server (share icon cache for /icon/ endpoint)
