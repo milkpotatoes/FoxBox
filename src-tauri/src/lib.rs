@@ -528,14 +528,26 @@ impl IconCache {
         let tx = self.conn.unchecked_transaction()
             .map_err(|e| format!("Failed to begin transaction: {e}"))?;
         for (bundle_name, icon_blob, icon_mime, app_name, updated_at) in &rows {
-            tx.execute(
-                "INSERT OR IGNORE INTO icons (bundle_name, icon_blob, icon_mime, app_name, updated_at) VALUES (?, ?, ?, ?, ?)",
-                rusqlite::params![bundle_name, icon_blob, icon_mime, app_name, updated_at],
-            ).ok();
+            // If the seed has actual icon data (blob is not null/empty),
+            // use INSERT OR REPLACE so it overwrites negative cache entries.
+            // If the seed entry has no blob, use INSERT OR IGNORE to avoid
+            // overwriting real data with a negative cache entry.
+            if icon_blob.as_ref().is_some_and(|b| !b.is_empty()) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO icons (bundle_name, icon_blob, icon_mime, app_name, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    rusqlite::params![bundle_name, icon_blob, icon_mime, app_name, updated_at],
+                ).ok();
+            } else {
+                tx.execute(
+                    "INSERT OR IGNORE INTO icons (bundle_name, icon_blob, icon_mime, app_name, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    rusqlite::params![bundle_name, icon_blob, icon_mime, app_name, updated_at],
+                ).ok();
+            }
         }
         tx.commit().map_err(|e| format!("Failed to commit seed merge: {e}"))?;
 
-        eprintln!("[FoxBox] Merged {} icon entries from seed database", rows.len());
+        let icon_count = rows.iter().filter(|r| r.1.as_ref().is_some_and(|b| !b.is_empty())).count();
+        eprintln!("[FoxBox] Merged {} icon entries ({} with data) from seed database", rows.len(), icon_count);
         Ok(())
     }
 
@@ -1137,7 +1149,7 @@ struct IconResult {
 #[tauri::command]
 async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result<Vec<IconResult>, String> {
     // First pass: check cache for all bundles (quick, only reads DB)
-    let cache = app.state::<Mutex<IconCache>>();
+    let cache = app.state::<Arc<Mutex<IconCache>>>();
     let (results, uncached) = {
         let guard = cache.lock().map_err(|e| e.to_string())?;
         let mut results: Vec<IconResult> = Vec::new();
@@ -1177,8 +1189,8 @@ async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result
                         None => (Vec::new(), String::new(), String::new()),
                     };
 
-                    // Store in cache (both Tauri-managed and API-server-shared)
-                    let cache = app_bg.state::<Mutex<IconCache>>();
+                    // Store in cache
+                    let cache = app_bg.state::<Arc<Mutex<IconCache>>>();
                     if let Ok(guard) = cache.lock() {
                         if !blob.is_empty() {
                             guard.put(bundle, Some(blob.as_slice()), &mime, &app_name);
@@ -1186,12 +1198,6 @@ async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result
                             guard.put(bundle, None, "", &app_name);
                         }
                     }
-
-                    // Also update the API server's shared cache
-                    // (The Tauri-managed cache and API server cache are separate instances
-                    // pointing to the same DB file, but the API server needs its own
-                    // connection to serve the blob. Since both share the same SQLite DB,
-                    // the API server will see the updated row on next query.)
 
                     // Emit event so frontend can update the icon URL with cache-busting param
                     if !blob.is_empty() {
@@ -2094,21 +2100,18 @@ pub fn run() {
                 }
                 let _ = std::fs::write(&db_version, APP_VERSION);
             }
-            app.manage(Mutex::new(icon_cache));
+            let icon_cache_arc = Arc::new(Mutex::new(icon_cache));
+            app.manage(icon_cache_arc.clone());
 
             // Start the task API server (share icon cache for /icon/ endpoint)
             let ws_map = Arc::new(Mutex::new(HashMap::new()));
             let ws_map_clone = ws_map.clone();
             let app_handle_for_server = app.handle().clone();
-            let icon_cache_for_server = Arc::new(Mutex::new(
-                IconCache::new(&db_path)
-                    .map_err(|e| format!("Failed to init icon cache for API: {e}"))?
-            ));
 
             let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
 
             tauri::async_runtime::spawn(async move {
-                let port = api_server::start(app_handle_for_server, ws_map_clone, icon_cache_for_server).await;
+                let port = api_server::start(app_handle_for_server, ws_map_clone, icon_cache_arc).await;
                 let _ = port_tx.send(port);
             });
 

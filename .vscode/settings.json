@@ -1,0 +1,7 @@
+{
+  "nix.enableLanguageServer": true,
+  "nix.serverPath": "nil",
+  "svelte.plugin.svelte.defaultScriptLanguage": "typescript",
+  "rust-analyzer.cargo.target": null,
+  "typescript.tsdk": "node_modules/typescript/lib"
+}
