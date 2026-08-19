@@ -494,8 +494,12 @@ impl IconCache {
                 icon_mime TEXT NOT NULL DEFAULT '',
                 app_name TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS blacklist (
+                bundle_name TEXT PRIMARY KEY,
+                reason TEXT NOT NULL DEFAULT ''
             );"
-        ).map_err(|e| format!("Failed to create icons table: {e}"))?;
+        ).map_err(|e| format!("Failed to create tables: {e}"))?;
         Ok(Self { conn })
     }
 
@@ -544,6 +548,25 @@ impl IconCache {
                 ).ok();
             }
         }
+
+        // Merge blacklist entries
+        if let Ok(mut bl_stmt) = seed_conn.prepare("SELECT bundle_name, reason FROM blacklist") {
+            let bl_rows: Vec<(String, String)> = bl_stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .ok()
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                .unwrap_or_default();
+            for (bundle_name, reason) in &bl_rows {
+                tx.execute(
+                    "INSERT OR IGNORE INTO blacklist (bundle_name, reason) VALUES (?, ?)",
+                    rusqlite::params![bundle_name, reason],
+                ).ok();
+            }
+            if !bl_rows.is_empty() {
+                eprintln!("[FoxBox] Merged {} blacklist entries from seed database", bl_rows.len());
+            }
+        }
+
         tx.commit().map_err(|e| format!("Failed to commit seed merge: {e}"))?;
 
         let icon_count = rows.iter().filter(|r| r.1.as_ref().is_some_and(|b| !b.is_empty())).count();
@@ -614,6 +637,16 @@ impl IconCache {
             eprintln!("[FoxBox] Patched {} invalid icon entries from seed database", patched);
         }
         Ok(())
+    }
+
+    /// Check if a bundle is in the blacklist.
+    fn is_blacklisted(&self, bundle_name: &str) -> bool {
+        if let Ok(mut stmt) = self.conn.prepare("SELECT 1 FROM blacklist WHERE bundle_name = ?") {
+            if let Ok(mut rows) = stmt.query(rusqlite::params![bundle_name]) {
+                return rows.next().ok().flatten().is_some();
+            }
+        }
+        false
     }
 
     /// Get cached icon data URL for a bundle. Returns (data_url, app_name).
@@ -1205,6 +1238,8 @@ struct IconResult {
     /// Whether the icon was found in the SQLite cache.
     cached: bool,
     app_name: String,
+    /// Whether this app is blacklisted (cannot launch normally).
+    blacklisted: bool,
 }
 
 /// Check which bundle icons are cached and trigger background fetching for uncached ones.
@@ -1223,10 +1258,12 @@ async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result
             let (_, app_name) = guard.get(bundle);
             // get_blob checks if a real icon blob exists
             let cached = guard.get_blob(bundle).is_some();
+            let blacklisted = guard.is_blacklisted(bundle);
             results.push(IconResult {
                 bundle_name: bundle.clone(),
                 cached,
                 app_name,
+                blacklisted,
             });
             if !cached {
                 uncached.push(bundle.clone());
@@ -1302,6 +1339,11 @@ fn resolve_tasks_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Strin
         if tasks_path.is_dir() {
             return Ok(tasks_path);
         }
+        // Tauri encodes ../resources as _up_/ in the bundle
+        let up_tasks_path = resource_dir.join("_up_").join("tasks");
+        if up_tasks_path.is_dir() {
+            return Ok(up_tasks_path);
+        }
     }
 
     // 2. Walk up from the exe directory (handles `tauri dev` where exe is in
@@ -1355,6 +1397,11 @@ fn resolve_tasks_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Strin
             if tasks_path.is_dir() {
                 return Ok(tasks_path);
             }
+            // Also check _up_ encoding
+            let up_tasks_path = parent.join("_up_").join("tasks");
+            if up_tasks_path.is_dir() {
+                return Ok(up_tasks_path);
+            }
         }
     }
 
@@ -1368,6 +1415,9 @@ fn find_seed_db(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     if let Ok(resource_dir) = app.path().resource_dir() {
         let p = resource_dir.join("icon_cache.db");
         if p.is_file() { return Some(p); }
+        // Tauri encodes ../resources as _up_/ in the bundle
+        let p_up = resource_dir.join("_up_").join("icon_cache.db");
+        if p_up.is_file() { return Some(p_up); }
     }
     // 2. Walk up from exe
     if let Ok(exe) = std::env::current_exe() {
@@ -1400,6 +1450,14 @@ fn find_source_dirs(app: &tauri::AppHandle) -> (Option<std::path::PathBuf>, Opti
         let t = resource_dir.join("tasks");
         if t.is_dir() { tasks_dir = Some(t); }
         bin_dir = try_bin(&resource_dir);
+        // Tauri encodes ../resources as _up_/ in the bundle
+        if tasks_dir.is_none() {
+            let t_up = resource_dir.join("_up_").join("tasks");
+            if t_up.is_dir() { tasks_dir = Some(t_up); }
+        }
+        if bin_dir.is_none() {
+            bin_dir = try_bin(&resource_dir.join("_up_"));
+        }
     }
 
     // Walk up from exe to find source dirs
