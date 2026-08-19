@@ -551,6 +551,71 @@ impl IconCache {
         Ok(())
     }
 
+    /// Patch invalid (null/empty blob) cache entries with data from the seed database.
+    /// Unlike `merge_from`, this only overwrites entries where the runtime DB
+    /// has a negative cache (no icon) but the seed DB has actual icon data.
+    fn patch_from_seed(&self, seed_path: &std::path::Path) -> Result<(), String> {
+        if !seed_path.is_file() {
+            return Ok(());
+        }
+        let seed_conn = Connection::open(seed_path)
+            .map_err(|e| format!("Failed to open seed DB: {e}"))?;
+        let mut stmt = seed_conn
+            .prepare("SELECT bundle_name, icon_blob, icon_mime, app_name, updated_at FROM icons WHERE icon_blob IS NOT NULL AND length(icon_blob) > 0")
+            .map_err(|e| format!("Failed to query seed DB: {e}"))?;
+        let rows: Vec<(String, Vec<u8>, String, String, i64)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to read seed DB: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        // Find bundle names in the runtime DB that have invalid (null/empty) icons
+        let invalid_bundles: Vec<String> = self.conn
+            .prepare("SELECT bundle_name FROM icons WHERE icon_blob IS NULL OR length(icon_blob) = 0")
+            .map_err(|e| format!("Failed to query invalid icons: {e}"))?
+            .query_map([], |row| row.get(0))
+            .map_err(|e| format!("Failed to read invalid icons: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        if invalid_bundles.is_empty() {
+            return Ok(());
+        }
+
+        let invalid_set: std::collections::HashSet<String> = invalid_bundles.into_iter().collect();
+
+        let tx = self.conn.unchecked_transaction()
+            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+        let mut patched = 0u32;
+        for (bundle_name, icon_blob, icon_mime, app_name, updated_at) in &rows {
+            if invalid_set.contains(bundle_name) {
+                tx.execute(
+                    "UPDATE icons SET icon_blob = ?, icon_mime = ?, app_name = ?, updated_at = ? WHERE bundle_name = ?",
+                    rusqlite::params![icon_blob, icon_mime, app_name, updated_at, bundle_name],
+                ).ok();
+                patched += 1;
+            }
+        }
+        tx.commit().map_err(|e| format!("Failed to commit seed patch: {e}"))?;
+
+        if patched > 0 {
+            eprintln!("[FoxBox] Patched {} invalid icon entries from seed database", patched);
+        }
+        Ok(())
+    }
+
     /// Get cached icon data URL for a bundle. Returns (data_url, app_name).
     /// Returns empty string for data_url if not cached.
     fn get(&self, bundle_name: &str) -> (String, String) {
@@ -1836,6 +1901,23 @@ async fn run_task(
         }
     }
 
+    // Inject bundled hdc into task environment
+    let hdc_path = resolve_hdc();
+    if let Some(ref hdc) = hdc_path {
+        // Pass the full hdc path so scripts can use it directly
+        cmd.env("FOXBOX_HDC_PATH", hdc.clone());
+        // Also inject the directory into PATH so subprocess can find "hdc"
+        if let Some(hdc_dir) = std::path::Path::new(hdc).parent() {
+            let existing_path = std::env::var("PATH").unwrap_or_default();
+            let new_path = if existing_path.is_empty() {
+                hdc_dir.to_string_lossy().to_string()
+            } else {
+                format!("{}{}{}", hdc_dir.to_string_lossy(), if cfg!(windows) { ';' } else { ':' }, existing_path)
+            };
+            cmd.env("PATH", new_path);
+        }
+    }
+
     // Set FoxBox-specific environment variables
     let api_port = app.state::<ApiPort>();
     cmd.env("FOXBOX_API_PORT", api_port.0.to_string());
@@ -2099,6 +2181,13 @@ pub fn run() {
                     }
                 }
                 let _ = std::fs::write(&db_version, APP_VERSION);
+            }
+
+            // Always patch invalid entries from seed DB
+            if let Some(seed_path) = find_seed_db(app.handle()) {
+                if let Err(e) = icon_cache.patch_from_seed(&seed_path) {
+                    eprintln!("[FoxBox] Warning: seed DB patch failed: {e}");
+                }
             }
             let icon_cache_arc = Arc::new(Mutex::new(icon_cache));
             app.manage(icon_cache_arc.clone());
