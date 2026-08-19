@@ -11,7 +11,7 @@
     return label.replace(/\{(?:filled|outlined|thin|light|bold|grade-200|grade-negative|filled-bold|filled-grade-200):[^}]+\}|\{[^}]+\}/g, "").trim();
   }
 
-  let bottomHeight = $state(220);
+  let bottomHeight = $state(typeof window !== "undefined" ? Math.round(window.innerHeight * 0.4) : 400);
   let isResizing = $state(false);
 
   // Shell profile dropdown state
@@ -537,11 +537,7 @@
     margin-left: -1px;
     padding: 0;
     width: 16px;
-    height: 28px;
-  }
-
-  .shell-dropdown-arrow :global(.material-symbols-outlined) {
-    margin-top: 2px;
+    height: 24px;
   }
 
   /* Shell dropdown overlay & menu */
