@@ -53,7 +53,7 @@ const HDC_BINARY: &str = "hdc";
 fn resolve_hdc() -> Option<String> {
     // 1. Deployed tools directory (app_data_dir/tools/bin/<platform>/hdc)
     if let Some(data_dir) = dirs::data_dir() {
-        let deployed = data_dir.join("foxbox").join("tools").join("bin").join(BIN_PLATFORM).join(HDC_BINARY);
+        let deployed = data_dir.join("com.milkp.foxbox").join("tools").join("bin").join(BIN_PLATFORM).join(HDC_BINARY);
         if deployed.is_file() {
             return Some(deployed.to_string_lossy().to_string());
         }
@@ -1219,7 +1219,7 @@ async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result
 fn resolve_tasks_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     // 0. Deployed tools directory
     if let Some(data_dir) = dirs::data_dir() {
-        let deployed = data_dir.join("foxbox").join("tools").join("tasks");
+        let deployed = data_dir.join("com.milkp.foxbox").join("tools").join("tasks");
         if deployed.is_dir() {
             return Ok(deployed);
         }
@@ -1387,7 +1387,7 @@ fn find_source_dirs(app: &tauri::AppHandle) -> (Option<std::path::PathBuf>, Opti
 fn deploy_tools(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let data_dir = dirs::data_dir()
         .ok_or_else(|| "Cannot determine user data directory".to_string())?;
-    let tools_dir = data_dir.join("foxbox").join("tools");
+    let tools_dir = data_dir.join("com.milkp.foxbox").join("tools");
     let version_file = tools_dir.join(".version");
 
     // Check if we need to redeploy
