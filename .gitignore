@@ -2,7 +2,44 @@ node_modules/
 dist/
 src-tauri/target/
 .cache/
+# xdb wrapper build artifacts land at bin/<platform>/hdc[.exe] (recompiled by
+# src-tauri/build.rs); committed payloads live in wrapper/.
+bin/*/hdc
+bin/*/hdc.exe
 *.log
 *_output/
 __pycache__/
 *.pyc
+pack
+
+# --- governance 2025-12: assets & personal artifacts ---
+ssh_key
+*.pem
+# icon assets: runtime cache lives in user data dir; seed pack lives in
+# https://github.com/milkpotatoes/HOSSysAppIcon (private), never in this repo
+icons.zip
+src-tauri/icon_cache.db
+# prebuilt payloads pending redistribution decision (wrapper/hdc/trace_streamer)
+/bin/*/wrapper/
+/bin/*/trace_streamer*
+/bin/mac/
+# build & runtime output
+tools/**/target/
+data/
+# ad-hoc artifacts
+/foxbox-*/
+/foxbox-*.tar.gz
+*.tar.gz
+*.lz4
+screenCap_*.png
+layout_*.json
+docs/task-*.tar.gz*
+.directory
+# personal deploy scripts: contain real hosts/paths, sanitize before commit
+scripts/win-ssh.sh
+scripts/gui-update-win.sh
+scripts/install-adminkey.ps1
+scripts/install-sshkey.ps1
+scripts/diag-ssh.ps1
+# runtime exports inside tasks
+tasks/**/tasks.tar.lz4

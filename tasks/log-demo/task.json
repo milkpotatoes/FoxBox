@@ -1,0 +1,21 @@
+{
+  "name": "{terminal} 日志自检(临时)",
+  "description": "临时任务: 验证 {{FOXBOX_LOG_FORMATTER}} 日志格式化协议、ANSI SGR 渲染、行内 CSS/基础类/MD 图标与跨行归并/软换行↩提示 (声明/拆解/列对齐/归一化/失配行归并/安全边界/JSON行/来源name列/task.json静态声明), 验证完毕可删除",
+  "version": "0.11.1",
+  "runtime": "python",
+  "entry": "main.py",
+  "workdir": ".",
+  "env": {
+    "PYTHONIOENCODING": "utf-8"
+  },
+  "logFormatter": "{date:%YYYY-%mm-%dd} {time:%HH:%MM:%SS.%s} {level:debug,info,warn,error,fatal} {pid}/{tid} {text}",
+  "params": [
+    {
+      "key": "apps",
+      "label": "应用(含入口)回显",
+      "type": "app_entry",
+      "description": "工作台选中的应用, 以 包名/入口Ability 经 --apps nargs 传递并回显 (无入口应用自动忽略); 未选时内核以空列表降级传递",
+      "pass": "nargs"
+    }
+  ]
+}

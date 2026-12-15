@@ -1,0 +1,45 @@
+{
+  "name": "{build} 快照启动辅助工具",
+  "description": "批量管理应用快照启动 (ark_startup_cache): 强制启用 / 强制关闭 / 重置 (白名单应用保持, 未启用则补齐启用) / 清空快照文件 / 关闭白名单外应用快照 (白名单不检查不处理)",
+  "version": "1.2.0",
+  "runtime": "python",
+  "entry": "main.py",
+  "workdir": ".",
+  "logFormatter": "{time:%HH:%MM:%SS} {level:debug,info,warning,error,critical} [{name}] {text}",
+  "env": {
+    "PYTHONIOENCODING": "utf-8"
+  },
+  "params": [
+    {
+      "key": "device_id",
+      "label": "设备",
+      "type": "device",
+      "required": true,
+      "pass": "nargs",
+      "description": "从设备列表中选择目标设备 (可多选)"
+    },
+    {
+      "key": "pkg_name",
+      "label": "应用",
+      "type": "app",
+      "required": true,
+      "pass": "nargs",
+      "description": "从应用列表中选择要操作的应用 (可多选)"
+    },
+    {
+      "key": "option",
+      "label": "选项",
+      "type": "select",
+      "required": true,
+      "default": "enable",
+      "options": [
+        { "name": "enable", "label": "强制启用快照启动" },
+        { "name": "disable", "label": "强制关闭快照启动" },
+        { "name": "reset", "label": "重置快照启动 (白名单应用保持, 未启用则补齐启用)" },
+        { "name": "clear", "label": "清空快照文件" },
+        { "name": "disable_outside", "label": "关闭白名单外应用快照 (白名单不检查不处理)" }
+      ],
+      "description": "强制启用: 创建 ark_startup_cache 目录并配置属主与 SELinux 标签 (白名单外应用同样生效)\n强制关闭: 删除该目录 (白名单应用也删除)\n重置: 同强制关闭, 但 /system/etc/ark/app_startup_cache.json 定义的应用视为系统托管: 已正常启用则保持不动, 未启用则补齐启用\n清空快照文件: 仅删除目录内文件、保留目录 (启用状态不变, 下次启动重新生成)\n关闭白名单外应用快照: 仅删除白名单之外应用的目录, 白名单应用不检查其启用状态也不补齐 (区别于重置)\n注: 实际执行目录变更前先强杀目标应用; 判定为保持不动时连强杀一并跳过\n强制启用/强制关闭按 4 应用一组批处理 (每组一次 hdc shell 完成强杀+变更+验证), 降低进程启动开销"
+    }
+  ]
+}

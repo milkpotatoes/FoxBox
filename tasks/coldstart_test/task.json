@@ -1,0 +1,322 @@
+{
+  "name": "{bolt} 冷启动性能测试",
+  "description": "SmartPerf 冷启动性能自动化测试，包含进程清理、Trace 录制、数据回传与分析",
+  "version": "1.8.8",
+  "runtime": "python",
+  "entry": "main.py",
+  "workdir": ".",
+  "logFormatter": "{time:%HH:%MM:%SS} {level:debug,info,warning,error,critical} [{name}] {text}",
+  "env": {
+    "PYTHONIOENCODING": "utf-8"
+  },
+  "params": [
+    {
+      "key": "device_id",
+      "label": "设备",
+      "type": "device",
+      "required": true,
+      "pass": "nargs",
+      "description": "从设备列表中选择目标设备"
+    },
+    {
+      "key": "pkg_name",
+      "label": "应用",
+      "type": "app_entry",
+      "required": true,
+      "pass": "nargs",
+      "description": "从应用列表中选择要测试的应用 (以 包名/入口 传递, 无入口应用自动忽略; 入口失配时脚本回退逐设备 wukong 解析)"
+    },
+    {
+      "key": "iterations",
+      "label": "测试轮次",
+      "type": "string",
+      "required": false,
+      "description": "正式测试轮次数，建议 3~5 轮",
+      "default": "5"
+    },
+    {
+      "key": "test_mode",
+      "label": "迭代方式",
+      "type": "select",
+      "required": false,
+      "description": "逐应用跑：每个应用连续跑 N 轮；轮转跑：多应用 A-B-C 交替轮转（两种模式迭代次数均按应用独立计算，每应用各 N 轮）",
+      "options": [
+        { "name": "sequential", "label": "逐应用跑 (N轮)" },
+        { "name": "round_robin", "label": "轮转跑 (A-B-C)" }
+      ],
+      "default": "sequential"
+    },
+    {
+      "key": "launch_method",
+      "label": "启动方式",
+      "type": "select",
+      "required": false,
+      "description": "启动方式: aa_start 命令启动 / click 模拟点击",
+      "options": [
+        { "name": "aa_start", "label": "aa start 命令" },
+        { "name": "click", "label": "模拟点击桌面图标 (识别率较低)" }
+      ],
+      "default": "aa_start"
+    },
+    {
+      "key": "first_frame_rules",
+      "label": "首帧判定规则(多行)",
+      "type": "textarea",
+      "required": false,
+      "description": "逐应用定制冷启动终点与堆栈关键字统计窗口右端, 每行 '<模式>: <方法> [参数] #备注' (冒号后可无空格, #为注释, 空行忽略)。模式支持 fnmatch 通配符: com.example.* 前缀 / * 全局。\n方法: \n- bigger <ms>=首个耗时≥ms的vsync帧\n- max <N>=前N个vsync周期中最大帧\n- index <i>=第i个周期(从1起, first=首帧)\n优先级: 后定义的规则覆盖先定义的; 先定义的精确包名规则被后定义通配符覆盖时会打印警告。未写规则的应用自动走现口径 (与 index 1 一致, 无需显式声明); 全部留空 = 行为与旧版一致",
+      "default": "# com.example.app: bigger 50\n# com.example.app1:max 5 # support no blank format\n# com.example.app2: index 1 # frame id, start with 1\n# *: index 1  # 可选: '*' 通配行放最前, 具体规则写在后面才会生效",
+      "category": "advance"
+    },
+    {
+      "key": "enable_thermal_control",
+      "label": "温控保护",
+      "type": "boolean",
+      "required": false,
+      "description": "每轮前检测设备温度，超过阈值则暂停等待降温",
+      "default": true
+    },
+    {
+      "key": "_grp_strategy",
+      "label": "运行策略",
+      "type": "subheading",
+      "category": "settings"
+    },
+    {
+      "key": "target_ark_prop",
+      "label": "调试属性检测",
+      "type": "string",
+      "required": false,
+      "description": "persist.ark.properties 期望值，不符则写入并重启设备；留空则跳过检测",
+      "default": "0x105c",
+      "category": "settings"
+    },
+    {
+      "key": "enable_warmup",
+      "label": "预热",
+      "type": "boolean",
+      "required": false,
+      "description": "正式测试前预热启动一轮，消除 dex2oat/AOT 编译等首次启动偏斜",
+      "default": true,
+      "category": "settings"
+    },
+    {
+      "key": "warmup_duration",
+      "label": "预热时长下限(秒)",
+      "type": "number",
+      "required": false,
+      "description": "预热轮静置下限 (默认10s, 与 Trace 录制时长解耦): 命中早于下限也静置满; 应用起得慢命中晚于下限时延长至命中(+2s静置), 封顶 Trace 录制时长",
+      "default": 10,
+      "category": "settings"
+    },
+    {
+      "key": "enable_round_reboot",
+      "label": "轮后重启设备",
+      "type": "boolean",
+      "required": false,
+      "description": "每轮执行完成后重启设备再继续测试: 逐应用跑=单个应用全部轮次测完后重启; 轮转跑=每轮(全应用各过一次)测完后重启。勾选预热时重启后自动补一轮预热再进入下一轮。重启前会先等该设备后台回传/分析完成 (防当轮数据丢失)，重启后自动等上线、重下屏幕常亮并重置解锁检测; 末个应用/末轮测完不重启",
+      "default": false,
+      "category": "settings"
+    },
+    {
+      "key": "enable_screenshot",
+      "label": "截图并保存",
+      "type": "boolean",
+      "required": false,
+      "description": "保存启动前后的屏幕截图",
+      "default": true,
+      "category": "settings"
+    },
+    {
+      "key": "enable_gzip",
+      "label": "Gzip 压缩传输",
+      "type": "boolean",
+      "required": false,
+      "description": "设备端就地 gzip 压缩 Trace 文件后传输，失败自动回退直传；每个压缩文件回传完成后打印一行体积/速率与预估净节省（不做汇总）",
+      "default": true,
+      "category": "settings"
+    },
+    {
+      "key": "enable_anti_self_start",
+      "label": "防自启前置强杀",
+      "type": "boolean",
+      "required": false,
+      "description": "启动 Trace 前一瞬间再次强杀应用，防止后台自启污染 Trace",
+      "default": true,
+      "category": "settings"
+    },
+    {
+      "key": "recents_interval_rounds",
+      "label": "Recent 清理周期(轮)",
+      "type": "number",
+      "required": false,
+      "description": "0=每轮都清理: 首次全量校验授权后, 后续轮全程走盲清快速路径 (Home+SuperTab+1s+点击缓存垃圾桶, 零 dump 校验; 任务面板全程不变, 授权不设过期)。N≥1=每 N 个测试轮强制一次全量校验 (刷新盲清缓存), 其余轮整段跳过 (仅强杀目标应用)。多台任务并行共用设备时建议 N=1 保持每轮全量",
+      "default": 0,
+      "category": "settings"
+    },
+    {
+      "key": "_grp_capture",
+      "label": "采集参数",
+      "type": "subheading",
+      "category": "settings"
+    },
+    {
+      "key": "trace_duration",
+      "label": "Trace 录制时长(秒)",
+      "type": "number",
+      "required": false,
+      "description": "Trace 录制时长(秒)",
+      "default": 20,
+      "category": "settings"
+    },
+    {
+      "key": "trace_post_wait_seconds",
+      "label": "落盘缓冲时长(秒)",
+      "type": "number",
+      "required": false,
+      "description": "停止 Trace 后等待设备端文件落盘的兜底时长(秒)。脚本会先轮询等待 hiprofiler_cmd 进程退出(文件已关闭)，此参数作为低 IO 性能设备的额外安全余量",
+      "default": 2,
+      "category": "settings"
+    },
+    {
+      "key": "max_retries",
+      "label": "最大重试次数",
+      "type": "number",
+      "required": false,
+      "description": "单轮测试失败后的最大重试次数",
+      "default": 3,
+      "category": "settings"
+    },
+    {
+      "key": "round_delay",
+      "label": "轮次间等待(秒)",
+      "type": "number",
+      "required": false,
+      "description": "每轮测试之间的间隔时间（秒）",
+      "default": 3,
+      "category": "settings"
+    },
+    {
+      "key": "outlier_threshold",
+      "label": "异常值变异系数(%)",
+      "type": "number",
+      "required": false,
+      "description": "与均值偏差超过此百分比时标记为异常值",
+      "default": 15,
+      "category": "settings"
+    },
+    {
+      "key": "_grp_verify",
+      "label": "首帧与首屏检测",
+      "type": "subheading",
+      "category": "settings"
+    },
+    {
+      "key": "enable_coldstart_verify",
+      "label": "冷启动标志验证",
+      "type": "boolean",
+      "required": false,
+      "description": "验证 Trace 中是否包含冷启动标志函数，缺失则判定为无效并触发重试",
+      "default": true,
+      "category": "settings"
+    },
+    {
+      "key": "coldstart_flags",
+      "label": "冷启动标志",
+      "type": "string",
+      "required": false,
+      "description": "验证 Trace 中是否包含这些标志函数（首帧相关），缺失则判定为无效冷启动。多个用逗号分隔。",
+      "default": "SetAppSandboxProperty,OHOS::AppExecFwk::MainThread::Init,OHOS::AbilityRuntime::JsRuntime::Create",
+      "category": "settings"
+    },
+    {
+      "key": "enable_first_screen_detect",
+      "label": "首屏检测",
+      "type": "boolean",
+      "required": false,
+      "description": "启动后轮询 dumpLayout 搜索首屏关键词，命中即认为主页面加载完成",
+      "default": true,
+      "category": "settings"
+    },
+    {
+      "key": "enable_stop_trace_early",
+      "label": "首屏命中即停录",
+      "type": "boolean",
+      "required": false,
+      "description": "true: 首屏命中后立即停录 (Trace 时长仅作兑底自停线); false: 持续录制到 Trace 时长到点自停, 保留完整录制窗口数据",
+      "default": true,
+      "category": "settings"
+    },
+    {
+      "key": "first_screen_keywords",
+      "label": "首屏关键词",
+      "type": "string",
+      "required": false,
+      "description": "在应用 UI 窗口子树中搜索这些关键词（主页面检查），命中任一即认为首屏加载完成。多个用逗号分隔。注意: 默认值适用商城类应用, 与目标应用界面不符时轮询会在录制时长封顶后自动停止 (不再白等), 建议改填应用首屏真实可见文本 (真机实测: 华为备忘录为 备忘/待办/全部备忘, OpenHarmony 笔记为 全部笔记)",
+      "default": "首页,我,登录,注册",
+      "category": "settings"
+    },
+    {
+      "key": "post_script",
+      "label": "轮后处理脚本(多行)",
+      "type": "textarea",
+      "required": false,
+      "description": "每轮 (含预热轮) 成功完成后执行一次多行脚本: 正式轮在数据回传/分析完成后, 预热轮 round=0 且 trace/耗时等数据类模板置空; 退出码非0 → 中断任务 (停止所有设备剩余轮次, 任务返回失败码, 本轮在报告中标记失败)。\n首行可用 #! 声明执行器 (如 #!/bin/bash、#!cmd /c、#!python3、#!powershell -File), 该行由任务侧剥离后把正文写入临时文件交给执行器 (argv 末尾自动追加脚本路径); 即便 cmd 等不以 # 为注释的启动器, 首行 # 开头内容也一律按注释剥离。无 #! 行时回落平台默认 (Windows: cmd /c, 其它: /bin/sh); 文件后缀按执行器自动选 .bat/.ps1/.py/.sh。正文里 # 行对其他执行器是否有效由启动器自身决定。\n模板参数 (双通道注入): {{device}} 设备序列号, {{pkg_name}} 应用包名, {{app_name}} 应用名 (真实标签, 无标签时回落「应用N」别名), {{ability}} 入口 Ability, {{trace}} 本轮 trace 文件路径 (预热轮为空), {{trace_db}} 解析后 db 路径, {{trace_archive}} 归档 zip 路径, {{round}} 轮次号 (预热轮固定 0), {{total}} 总轮次, {{output_dir}} 任务输出目录, {{round_dir}} 本轮输出目录, {{hdc_server}} 远程 hdc 服务地址 (直连时为空), {{coldstart_ms}} 本轮冷启动耗时, {{pre_screenshot}}/{{post_screenshot}} 前后截图路径。同名大写 FOXBOX_* 环境变量同步提供 (cmd 用 %FOXBOX_TRACE%, bash 用 $FOXBOX_TRACE)。\n高级模板: {{#if key}}内容{{/if}} 条件段 —— key 值为空 (空串/False/空列表等) 时整段忽略, 且该段独占一行时连行一并删除 (行内段仅删段不留空行); 支持 {{#if key}}内容{{else}}兜底内容{{/if}}, 支持任意嵌套; 未知 key 按空处理并在日志告警。例: hdc {{#if hdc_server}}-s {{hdc_server}}{{/if}} -t {{device}} shell ls —— 直连 (hdc_server 为空) 时孤立 -s 连同条件段整体消失, 无需再写 shell 条件语法。\n超时 300s 按失败处理; 留空=关闭。示例:\n#!/bin/bash\necho \"R{{round}}/{{total}} {{pkg_name}} cold={{coldstart_ms}}ms\" >> /tmp/coldstart.log\ntest -s \"{{trace}}\"  # trace 缺失则中断任务\n# 高级条件段示例 (直连时孤立 -s 不残留; 若段占整行则此行整体消失):\n# hdc {{#if hdc_server}}-s {{hdc_server}}{{/if}} -t {{device}} shell ls\n",
+      "default": "",
+      "category": "advance"
+    },
+    {
+      "key": "stack_keywords",
+      "label": "堆栈关键字",
+      "type": "string",
+      "required": false,
+      "description": "预设堆栈关键字用于定位性能瓶颈，统计各关键字总调用耗时。多个用逗号分隔。支持层级语法: {a}->{b}。口径: 仅目标进程主线程、「应用启动→首次vsync发送完成」窗口内命中节点 dur 区间并集 (子串匹配, 嵌套/重叠只计一次; raw_ms 保留直和供对账)。前导 * 标记全程关键字: 不受截窗约束, 按主线程全周期累计 (报表列名后缀「(全程)」), 不影响冷启动耗时; 可用于统计首帧/首个vsync后的懒加载段, 如 *GetPkgInfo。双括号 [[state]] 表示主线程执行状态耗时 (查 thread_state 表, 窗口=启动→首帧, 合计≈冷启动耗时; 列名后缀「(状态)」): 支持 running/runnable(R,R+)/sleep(S)/interrupt(D,D-IO,D-NIO) 及库内状态码如 [[D]]",
+      "default": "Instantiate,LoadJSPandaFileSecure,Evaluate,[[running]],[[runnable]],[[sleep]],[[interrupt]]",
+      "category": "settings"
+    },
+    {
+      "key": "thermal_threshold",
+      "label": "温度阈值(°C)",
+      "type": "number",
+      "required": false,
+      "description": "温控保护触发温度，超过则暂停等待降温",
+      "default": 40,
+      "category": "settings"
+    },
+    {
+      "key": "_grp_report",
+      "label": "报告与日志",
+      "type": "subheading",
+      "category": "settings"
+    },
+    {
+      "key": "enable_auto_save_xlsx",
+      "label": "生成 Excel 报表",
+      "type": "boolean",
+      "required": false,
+      "description": "测试结束生成格式化 Excel 报表（自动从工具目录导入 openpyxl）",
+      "default": true,
+      "category": "settings",
+      "group": "report_format"
+    },
+    {
+      "key": "enable_auto_save_json",
+      "label": "保存 JSON 原始数据",
+      "type": "boolean",
+      "required": false,
+      "description": "测试结束保存 JSON 原始数据",
+      "default": false,
+      "category": "settings",
+      "group": "report_format"
+    },
+    {
+      "key": "log_level",
+      "label": "日志等级",
+      "type": "select",
+      "required": false,
+      "description": "脚本日志输出级别",
+      "options": ["DEBUG", "INFO", "WARNING", "ERROR"],
+      "default": "INFO",
+      "category": "settings"
+    }
+  ]
+}
