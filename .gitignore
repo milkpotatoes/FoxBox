@@ -6,6 +6,9 @@ src-tauri/target/
 # src-tauri/build.rs); committed payloads live in wrapper/.
 bin/*/hdc
 bin/*/hdc.exe
+bin/*/libs/
+bin/*/libusb_shared.so
+bin/*/libusb_shared.dll
 *.log
 *_output/
 __pycache__/
