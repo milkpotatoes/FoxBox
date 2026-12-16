@@ -30,6 +30,7 @@ base64 = "0.22"
 which = "7"
 rusqlite = { version = "0.31", features = ["bundled"] }
 sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 ureq = "3"
 axum = { version = "0.7", features = ["ws"] }
 futures-util = "0.3"

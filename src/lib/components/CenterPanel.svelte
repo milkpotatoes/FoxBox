@@ -118,19 +118,27 @@
     return `--mono-bg: hsl(${hue}, 42%, 40%); --mono-bg2: hsl(${(hue + 24) % 360}, 48%, 52%)`;
   }
 
-  // Import an icon seed pack (manifest.json + icons/) from a user-chosen directory.
-  async function importIconSeed() {
+  // Import an icon seed pack from a user-chosen .zip container or directory
+  // (manifest.json + icons/ layout). The backend streams zips without
+  // extracting to disk.
+  async function importIconSeed(kind: "zip" | "dir") {
     try {
-      const dir = await open({
-        directory: true,
-        multiple: false,
-        title: "选择图标包目录(需包含 manifest.json 与 icons/)",
-      });
-      if (!dir) return;
+      const picked = kind === "zip"
+        ? await open({
+            multiple: false,
+            filters: [{ name: "图标包 (zip)", extensions: ["zip"] }],
+            title: "选择图标包压缩包(manifest.json + icons/ 布局)",
+          })
+        : await open({
+            directory: true,
+            multiple: false,
+            title: "选择图标包目录(需包含 manifest.json 与 icons/)",
+          });
+      if (!picked) return;
       const r = await invoke<{
         imported: number; skipped_existing: number; missing_files: number;
         bad_checksum: number; blacklisted: number;
-      }>("import_icon_seed", { dir });
+      }>("import_icon_seed", { path: String(picked) });
       const parts = [`新增 ${r.imported}`, `已有跳过 ${r.skipped_existing}`];
       if (r.blacklisted) parts.push(`黑名单 +${r.blacklisted}`);
       if (r.missing_files) parts.push(`缺文件 ${r.missing_files}`);
@@ -750,9 +758,13 @@
                 <span>显示系统应用</span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-item" onclick={() => { menuOpen = false; importIconSeed(); }}>
-                <Icon name="image" size={16} />
-                <span>导入图标包</span>
+              <button class="menu-item" onclick={() => { menuOpen = false; importIconSeed("zip"); }}>
+                <Icon name="folder_zip" size={16} />
+                <span>导入图标包 (zip)</span>
+              </button>
+              <button class="menu-item" onclick={() => { menuOpen = false; importIconSeed("dir"); }}>
+                <Icon name="folder_open" size={16} />
+                <span>导入图标目录</span>
               </button>
             </div>
           {/if}

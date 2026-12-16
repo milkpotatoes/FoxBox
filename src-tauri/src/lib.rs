@@ -1317,25 +1317,62 @@ async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result
     Ok(results)
 }
 
-/// Import an icon seed pack (manifest.json + icons/ layout) into the user's
-/// icon cache. Fills only entries without real icon data; user-fetched icons
-/// are never overwritten. Entry paths are validated against directory escape.
+/// Import an icon seed pack into the user's icon cache. Accepts either a
+/// directory (manifest.json + icons/) or a .zip container with the same
+/// layout. Fills only entries without real icon data; user-fetched icons
+/// are never overwritten. Entry paths are validated against directory
+/// escape; zip payloads are streamed (never extracted to disk) with
+/// per-entry and total size caps.
 #[tauri::command]
 async fn import_icon_seed(
     state: tauri::State<'_, Arc<Mutex<IconCache>>>,
-    dir: String,
+    path: String,
 ) -> Result<serde_json::Value, String> {
     use sha2::{Digest, Sha256};
-    let root = std::path::PathBuf::from(&dir);
-    let manifest_path = root.join("manifest.json");
-    let raw = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
+    use std::io::Read;
+
+    const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024; // per icon
+    const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
+
+    let root = std::path::PathBuf::from(&path);
+    let is_zip = root.is_file()
+        && root
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("zip"))
+            .unwrap_or(false);
+
+    let mut zip_ar: Option<zip::ZipArchive<std::fs::File>> = if is_zip {
+        let f = std::fs::File::open(&root)
+            .map_err(|e| format!("Failed to open {}: {e}", root.display()))?;
+        Some(zip::ZipArchive::new(f).map_err(|e| format!("Invalid zip archive: {e}"))?)
+    } else {
+        None
+    };
+
+    let manifest_raw: String = if let Some(z) = zip_ar.as_mut() {
+        let rf = z
+            .by_name("manifest.json")
+            .map_err(|_| "zip archive is missing manifest.json".to_string())?;
+        let mut s = String::new();
+        rf.take(MAX_MANIFEST_BYTES)
+            .read_to_string(&mut s)
+            .map_err(|e| format!("Failed to read manifest.json: {e}"))?;
+        s
+    } else {
+        let manifest_path = root.join("manifest.json");
+        std::fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?
+    };
     let manifest: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid manifest.json: {e}"))?;
+        serde_json::from_str(&manifest_raw).map_err(|e| format!("Invalid manifest.json: {e}"))?;
     let entries = manifest
         .get("entries")
         .and_then(|v| v.as_object())
         .ok_or_else(|| "manifest.json has no \"entries\" object".to_string())?;
+    if entries.len() > 20_000 {
+        return Err(format!("manifest too large: {} entries", entries.len()));
+    }
 
     let cache = state.lock().map_err(|e| e.to_string())?;
     let (mut imported, mut skipped, mut missing, mut bad_hash) = (0usize, 0usize, 0usize, 0usize);
@@ -1351,9 +1388,31 @@ async fn import_icon_seed(
             missing += 1;
             continue;
         }
-        let Ok(bytes) = std::fs::read(root.join(rel)) else {
-            missing += 1;
-            continue;
+        let bytes: Vec<u8> = if let Some(z) = zip_ar.as_mut() {
+            // Names come from the validated manifest only — arbitrary zip
+            // entries are never opened, so extraction cannot escape anything.
+            let Ok(rf) = z.by_name(&rel.to_string_lossy().replace('\\', "/")) else {
+                missing += 1;
+                continue;
+            };
+            if rf.size() > MAX_ENTRY_BYTES {
+                missing += 1;
+                continue;
+            }
+            let mut v = Vec::new();
+            if rf.take(MAX_ENTRY_BYTES + 1).read_to_end(&mut v).is_err() || v.len() as u64 > MAX_ENTRY_BYTES {
+                missing += 1;
+                continue;
+            }
+            v
+        } else {
+            match std::fs::read(root.join(rel)) {
+                Ok(b) => b,
+                Err(_) => {
+                    missing += 1;
+                    continue;
+                }
+            }
         };
         if let Some(expect) = meta.get("sha256").and_then(|v| v.as_str()) {
             let got = format!("{:x}", Sha256::digest(&bytes));
@@ -1380,7 +1439,17 @@ async fn import_icon_seed(
     }
 
     let mut blacklisted = 0usize;
-    if let Ok(raw) = std::fs::read_to_string(root.join("blacklist.json")) {
+    let bl_raw: Option<String> = if let Some(z) = zip_ar.as_mut() {
+        z.by_name("blacklist.json")
+            .ok()
+            .and_then(|rf| {
+                let mut s = String::new();
+                rf.take(1024 * 1024).read_to_string(&mut s).ok().map(|_| s)
+            })
+    } else {
+        std::fs::read_to_string(root.join("blacklist.json")).ok()
+    };
+    if let Some(raw) = bl_raw {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(map) = v.as_object() {
                 for (bundle, reason) in map {
@@ -1397,7 +1466,7 @@ async fn import_icon_seed(
 
     eprintln!(
         "[FoxBox] Seed import from {}: {} imported, {} skipped, {} missing, {} bad checksum, {} blacklist rows",
-        dir, imported, skipped, missing, bad_hash, blacklisted
+        path, imported, skipped, missing, bad_hash, blacklisted
     );
     Ok(serde_json::json!({
         "imported": imported,
