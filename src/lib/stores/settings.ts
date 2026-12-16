@@ -3,9 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 
 /** Settings dialog visibility + active section (gear / menu entry points). */
 export const settingsOpen = writable(false);
-export const settingsTab = writable<"appearance" | "network" | "output" | "packs" | "about">("appearance");
+export const settingsTab = writable<
+  "device" | "presets" | "appearance" | "network" | "tasks" | "packs" | "about"
+>("device");
 
 export interface AppSettings {
+  device: { default_device: string };
   appearance: { terminal_font: string; terminal_font_size: number };
   network: { proxy_mode: string; proxy_url: string; trust_invalid_certs: boolean };
   output: { folder_template: string };
@@ -13,6 +16,7 @@ export interface AppSettings {
 }
 
 export const DEFAULTS: AppSettings = {
+  device: { default_device: "" },
   appearance: { terminal_font: "CaskaydiaCove NFM", terminal_font_size: 14 },
   network: { proxy_mode: "system", proxy_url: "", trust_invalid_certs: false },
   output: { folder_template: "" },
@@ -34,10 +38,4 @@ export async function ensureSettings(): Promise<AppSettings> {
     }
   }
   return get(appSettings);
-}
-
-export async function persistSettings(s: AppSettings): Promise<void> {
-  appSettings.set(s);
-  loaded = true;
-  await invoke("save_settings", { settings: s });
 }

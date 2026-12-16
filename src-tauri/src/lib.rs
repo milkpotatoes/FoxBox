@@ -1824,6 +1824,12 @@ mod pack_overlay_tests {
         assert!(store.bytes_total > 0);
     }
 }
+/// Report the app data directory (settings "关于" row).
+#[tauri::command]
+fn get_app_data_dir(app: tauri::AppHandle) -> String {
+    app.path().app_data_dir().map(|p| p.display().to_string()).unwrap_or_default()
+}
+
 /// Resolve the tasks directory.
 ///
 /// Search order:
@@ -2761,6 +2767,7 @@ pub fn run() {
             fetch_icons,
             get_icon_packs,
             set_icon_packs,
+            get_app_data_dir,
             settings::get_settings,
             settings::save_settings,
             list_task_templates,

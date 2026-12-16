@@ -32,6 +32,13 @@ impl ProxyEnv for portable_pty::CommandBuilder {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceSettings {
+    /// Device id preselected on startup ("" = none / remember last choice).
+    pub default_device: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceSettings {
@@ -82,6 +89,7 @@ pub struct PresetsSettings {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub device: DeviceSettings,
     pub appearance: AppearanceSettings,
     pub network: NetworkSettings,
     pub output: OutputSettings,
@@ -251,5 +259,6 @@ mod settings_tests {
         assert_eq!(partial.network.proxy_url, "http://p:1");
         assert_eq!(partial.appearance.terminal_font, "CaskaydiaCove NFM");
         assert_eq!(partial.appearance.terminal_font_size, 14);
+        assert_eq!(partial.device.default_device, "");
     }
 }
