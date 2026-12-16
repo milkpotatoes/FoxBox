@@ -25,13 +25,25 @@ export const DEFAULTS: AppSettings = {
 
 export const appSettings = writable<AppSettings>({ ...DEFAULTS });
 
+/** Live terminal style stores (December parity: TerminalTab reads these,
+ *  settings dialog hydrates them; existing terminals re-fit on change). */
+export const terminalFont = writable(DEFAULTS.appearance.terminal_font);
+export const terminalFontSize = writable(DEFAULTS.appearance.terminal_font_size);
+
+export function hydrateTerminalStores(s: AppSettings) {
+  terminalFont.set(s.appearance.terminal_font || DEFAULTS.appearance.terminal_font);
+  terminalFontSize.set(s.appearance.terminal_font_size || DEFAULTS.appearance.terminal_font_size);
+}
+
 let loaded = false;
 /** Load once (cached); returns the live settings object. */
 export async function ensureSettings(): Promise<AppSettings> {
   if (!loaded) {
     try {
       const s = await invoke<AppSettings>("get_settings");
-      appSettings.set({ ...DEFAULTS, ...s });
+      const merged = { ...DEFAULTS, ...s };
+      appSettings.set(merged);
+      hydrateTerminalStores(merged);
       loaded = true;
     } catch {
       /* keep defaults; retry next time */
