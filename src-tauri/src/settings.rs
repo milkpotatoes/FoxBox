@@ -1,29 +1,95 @@
-//! App settings persisted as app_data_dir/settings.json.
+//! App settings: `app_data/settings.json` persistence + proxy plumbing.
 //!
-//! Reconstructed from the pre-incident build's exported symbols
-//! (`foxbox_lib::settings::{Settings, get_settings, save_settings}`,
-//! field `proxy_url`) — the original source was lost in the git incident.
+//! Reconstructed from pre-incident build artifacts — the original source was
+//! lost in the git incident. Shape evidence (incremental metadata field
+//! tables): `Settings { appearance: AppearanceSettings { terminal_font,
+//! terminal_font_size }, network: NetworkSettings { proxy_mode, proxy_url,
+//! trust_invalid_certs }, output: OutputSettings { folder_template },
+//! presets: PresetsSettings { apps } }`, plus methods
+//! `Settings::load(&AppHandle)` / `Settings::write_proxy(&mut impl
+//! ProxyEnv)` / `Settings::http_agent()` and lib.rs fragments
+//! `strip_prefix("http://")` + `parse::<Authority>()` feeding `ureq` proxies.
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
+/// Environment target for proxy injection (portable-pty CommandBuilder,
+/// std::process::Command, …).
+pub trait ProxyEnv {
+    fn set_env(&mut self, key: &str, value: &str);
+}
+
+impl ProxyEnv for std::process::Command {
+    fn set_env(&mut self, key: &str, value: &str) {
+        self.env(key, value);
+    }
+}
+
+impl ProxyEnv for portable_pty::CommandBuilder {
+    fn set_env(&mut self, key: &str, value: &str) {
+        self.env(key, value);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    /// Terminal font family (CSS font-family list member), e.g.
+    /// "CaskaydiaCove NFM", "Hack Nerd Font", "MiSans VF".
+    pub terminal_font: String,
+    pub terminal_font_size: u8,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self { terminal_font: "CaskaydiaCove NFM".into(), terminal_font_size: 14 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkSettings {
+    /// "system" (inherit env proxies) | "custom" (proxy_url) | "direct".
+    pub proxy_mode: String,
+    /// Custom proxy URL incl. scheme, e.g. http://127.0.0.1:7890.
+    pub proxy_url: String,
+    /// Accept self-signed / invalid TLS certificates (lab endpoints).
+    pub trust_invalid_certs: bool,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self { proxy_mode: "system".into(), proxy_url: String::new(), trust_invalid_certs: false }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputSettings {
+    /// Folder naming template for task output dirs; tokens {name} {date}
+    /// {time} {id}; unknown tokens are dropped. Empty = script-provided path.
+    pub folder_template: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresetsSettings {
+    /// Preset app bundle names (quick-pick list).
+    pub apps: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Upstream proxy for icon/gallery HTTP requests, e.g. http://127.0.0.1:7890.
-    /// Also exported as http_proxy/https_proxy to pty/task child processes.
-    pub proxy_url: String,
-    /// Comma-separated host suffixes exempt from the proxy.
-    pub no_proxy: String,
-    /// Global timeout for icon fetch requests, seconds (0 = default 10).
-    pub icon_timeout_secs: u64,
-    /// Show the embedded terminal on startup.
-    pub terminal_on_start: bool,
+    pub appearance: AppearanceSettings,
+    pub network: NetworkSettings,
+    pub output: OutputSettings,
+    pub presets: PresetsSettings,
 }
 
-/// Process-wide cache so non-command code paths (pty/task spawn, icon fetch)
-/// can read settings without threading AppHandle everywhere.
+/// Process-wide cache so non-command paths (pty/task spawn, icon fetch)
+/// can read without threading AppHandle everywhere.
 static CACHED: Mutex<Option<Settings>> = Mutex::new(None);
 
 pub fn current() -> Settings {
@@ -40,51 +106,77 @@ pub fn put(s: &Settings) {
     }
 }
 
-fn settings_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
-    app.path().app_data_dir().ok().map(|d| d.join("settings.json"))
-}
-
-pub fn load(app: &tauri::AppHandle) -> Settings {
-    settings_path(app)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-pub fn save(app: &tauri::AppHandle, s: &Settings) -> Result<(), String> {
-    let p = settings_path(app).ok_or("no app data dir")?;
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+impl Settings {
+    pub fn load(app: &tauri::AppHandle) -> Settings {
+        app.path()
+            .app_data_dir()
+            .ok()
+            .and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
     }
-    let j = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
-    std::fs::write(&p, j).map_err(|e| format!("write settings.json: {e}"))
-}
 
-/// Proxy environment pairs to inject into child processes; empty when no
-/// proxy is configured.
-pub fn proxy_env(s: &Settings) -> Vec<(String, String)> {
-    let mut v = Vec::new();
-    if !s.proxy_url.trim().is_empty() {
-        v.push(("http_proxy".to_string(), s.proxy_url.clone()));
-        v.push(("https_proxy".to_string(), s.proxy_url.clone()));
-        if !s.no_proxy.trim().is_empty() {
-            v.push(("no_proxy".to_string(), s.no_proxy.clone()));
+    pub fn save(&self, app: &tauri::AppHandle) -> Result<(), String> {
+        let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let j = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("settings.json"), j).map_err(|e| e.to_string())
+    }
+
+    /// Effective proxy URL per mode ("" = none). "system" inherits the
+    /// parent http(s)_proxy environment variables.
+    pub fn effective_proxy(&self) -> String {
+        match self.network.proxy_mode.as_str() {
+            "custom" => self.network.proxy_url.trim().to_string(),
+            "system" => std::env::var("https_proxy")
+                .or_else(|_| std::env::var("http_proxy"))
+                .unwrap_or_default(),
+            _ => String::new(),
         }
     }
-    v
-}
 
-/// HTTP agent honoring proxy + icon timeout (ureq 3).
-pub fn http_agent(s: &Settings) -> ureq::Agent {
-    let secs = if s.icon_timeout_secs == 0 { 10 } else { s.icon_timeout_secs };
-    let mut b = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(secs)));
-    if !s.proxy_url.trim().is_empty() {
-        match ureq::Proxy::new(s.proxy_url.trim()) {
-            Ok(p) => b = b.proxy(Some(p)),
-            Err(e) => eprintln!("[FoxBox] invalid proxy_url {:?}: {e}", s.proxy_url),
+    /// Write proxy env vars into a child-process environment.
+    pub fn write_proxy<E: ProxyEnv>(&self, e: &mut E) {
+        let proxy = self.effective_proxy();
+        if proxy.is_empty() {
+            return;
+        }
+        e.set_env("http_proxy", &proxy);
+        e.set_env("https_proxy", &proxy);
+        let no = std::env::var("no_proxy").unwrap_or_default();
+        if !no.is_empty() {
+            e.set_env("no_proxy", &no);
         }
     }
-    b.build().new_agent()
+
+    /// ureq agent honoring proxy_mode/proxy_url + trust_invalid_certs (ureq 3).
+    pub fn http_agent(&self) -> ureq::Agent {
+        let mut b = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(10)));
+        if self.network.trust_invalid_certs {
+            b = b.tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .disable_verification(true)
+                    .build(),
+            );
+        }
+        let proxy = self.effective_proxy();
+        if !proxy.is_empty() {
+            // Accept both scheme-qualified and bare-authority forms.
+            let authority = proxy.strip_prefix("http://").unwrap_or(&proxy);
+            match authority.parse::<ureq::http::Uri>() {
+                Ok(uri) if uri.authority().is_some() => {
+                    match ureq::Proxy::new(uri.authority().unwrap().as_str()) {
+                        Ok(p) => b = b.proxy(Some(p)),
+                        Err(e) => eprintln!("[FoxBox] bad proxy {proxy}: {e}"),
+                    }
+                }
+                Ok(_) => eprintln!("[FoxBox] bad proxy {proxy}: missing authority"),
+                Err(e) => eprintln!("[FoxBox] bad proxy {proxy}: {e}"),
+            }
+        }
+        b.build().new_agent()
+    }
 }
 
 #[tauri::command]
@@ -94,38 +186,70 @@ pub async fn get_settings() -> Settings {
 
 #[tauri::command]
 pub async fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<(), String> {
-    save(&app, &settings)?;
+    settings.save(&app)?;
     put(&settings);
-    eprintln!("[FoxBox] settings saved (proxy={})", if settings.proxy_url.is_empty() { "off" } else { "on" });
+    eprintln!(
+        "[FoxBox] settings saved (proxy_mode={}, proxy={})",
+        settings.network.proxy_mode,
+        if settings.effective_proxy().is_empty() { "off" } else { "on" }
+    );
     Ok(())
+}
+
+/// Load + prime the process cache (called from setup).
+pub fn init(app: &tauri::AppHandle) -> Settings {
+    let s = Settings::load(app);
+    put(&s);
+    s
 }
 
 #[cfg(test)]
 mod settings_tests {
     use super::*;
 
-    #[test]
-    fn proxy_env_only_when_configured() {
-        assert!(proxy_env(&Settings::default()).is_empty());
-        let s = Settings {
-            proxy_url: "http://127.0.0.1:7890".into(),
-            no_proxy: "localhost".into(),
-            ..Default::default()
-        };
-        let pairs = proxy_env(&s);
-        assert_eq!(pairs.len(), 3);
-        assert!(pairs.iter().any(|(k, _)| k == "no_proxy"));
+    struct Sink(Vec<(String, String)>);
+    impl ProxyEnv for Sink {
+        fn set_env(&mut self, k: &str, v: &str) {
+            self.0.push((k.into(), v.into()));
+        }
     }
 
     #[test]
-    fn serde_round_trip_with_defaults() {
-        let s = Settings { icon_timeout_secs: 7, ..Default::default() };
-        let j = serde_json::to_string(&s).unwrap();
-        let back: Settings = serde_json::from_str(&j).unwrap();
-        assert_eq!(back.icon_timeout_secs, 7);
-        // partial json (older file) still parses
-        let partial: Settings = serde_json::from_str(r#"{"proxy_url":"http://p:1"}"#).unwrap();
-        assert_eq!(partial.proxy_url, "http://p:1");
-        assert_eq!(partial.icon_timeout_secs, 0);
+    fn proxy_mode_semantics() {
+        let mut s = Settings::default();
+        s.network.proxy_mode = "direct".into();
+        s.network.proxy_url = "http://x:1".into();
+        assert_eq!(s.effective_proxy(), "");
+        let mut sink = Sink(vec![]);
+        s.write_proxy(&mut sink);
+        assert!(sink.0.is_empty());
+
+        s.network.proxy_mode = "custom".into();
+        assert_eq!(s.effective_proxy(), "http://x:1");
+        let mut sink = Sink(vec![]);
+        s.write_proxy(&mut sink);
+        assert_eq!(sink.0.len(), 2); // http_proxy + https_proxy (+ no_proxy only if inherited)
+    }
+
+    #[test]
+    fn http_agent_accepts_proxy_forms() {
+        // must not panic for any input shape
+        for url in ["http://127.0.0.1:7890", "127.0.0.1:7890", "nonsense", ""] {
+            let mut s = Settings::default();
+            s.network.proxy_mode = "custom".into();
+            s.network.proxy_url = url.into();
+            s.network.trust_invalid_certs = true;
+            let _ = s.http_agent();
+        }
+    }
+
+    #[test]
+    fn json_round_trip_partial_and_defaults() {
+        let partial: Settings =
+            serde_json::from_str(r#"{"network":{"proxy_mode":"custom","proxy_url":"http://p:1"}}"#)
+                .unwrap();
+        assert_eq!(partial.network.proxy_url, "http://p:1");
+        assert_eq!(partial.appearance.terminal_font, "CaskaydiaCove NFM");
+        assert_eq!(partial.appearance.terminal_font_size, 14);
     }
 }

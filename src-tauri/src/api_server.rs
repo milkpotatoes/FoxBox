@@ -108,6 +108,146 @@ async fn set_output(
     Json(serde_json::json!({"ok": true}))
 }
 
+// ── Output-path template rendering (reconstructed) ─────────────
+
+/// Sanitize a display name for use inside a folder token: strip path
+/// separators / reserved chars / control chars, trim, and cap length.
+fn sanitize_display_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| !c.is_control())
+        .collect();
+    while out.starts_with('.') || out.starts_with(' ') {
+        out.remove(0);
+    }
+    while out.ends_with('.') || out.ends_with(' ') {
+        out.pop();
+    }
+    const CAP: usize = 60;
+    if out.chars().count() > CAP {
+        out = out.chars().take(CAP).collect();
+    }
+    out
+}
+
+/// Render the output folder for a task from a template with tokens
+/// {name} {date} {time} {id}; unknown tokens drop, empty template = "".
+/// Result gets a "-<task_id>" suffix unless the template already
+/// embeds {id} (dir_named_after_task_folder_plus_suffix).
+pub(crate) fn render_output_dir(template: &str, display_name: &str, task_id: u64) -> String {
+    if template.trim().is_empty() {
+        return String::new();
+    }
+    let now = chrono_free_now();
+    let has_id = template.contains("{id}");
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(i) = out_reserve(rest) {
+        let (pre, tail) = rest.split_at(i);
+        out.push_str(pre);
+        let end = match tail.find('}') {
+            Some(e) => e,
+            None => break,
+        };
+        let token = &tail[1..end];
+        match token {
+            "name" => out.push_str(&sanitize_display_name(display_name)),
+            "date" => out.push_str(&now.0),
+            "time" => out.push_str(&now.1),
+            "id" => out.push_str(&task_id.to_string()),
+            _ => {} // unknown tokens are dropped
+        }
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    let dir = sanitize_display_name(&out);
+    if dir.is_empty() {
+        return format!("task-{task_id}");
+    }
+    if has_id { dir } else { format!("{dir}-{task_id}") }
+}
+
+fn out_reserve(s: &str) -> Option<usize> {
+    s.find('{')
+}
+
+/// Current local-ish date/time strings without pulling a datetime crate:
+/// epoch-based UTC (fine for folder stamps).
+fn chrono_free_now() -> (String, String) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // civil-from-days (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (
+        format!("{y:04}-{:02}-{d:02}", m),
+        format!("{:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60),
+    )
+}
+
+#[cfg(test)]
+mod output_path_tests {
+    use super::*;
+
+    #[test]
+    fn template_expands_core_variables() {
+        let dir = render_output_dir("{name}-{id}", "Cold Start", 42);
+        assert_eq!(dir, "Cold Start-42");
+    }
+
+    #[test]
+    fn template_date_time_formats() {
+        let dir = render_output_dir("{date}T{time}-{id}", "x", 1);
+        // YYYY-MM-DDTHH:MM:SS-1
+        assert_eq!(dir.chars().nth(4), Some('-'));
+        assert!(dir.ends_with("-1"));
+    }
+
+    #[test]
+    fn template_unknown_tokens_dropped() {
+        let dir = render_output_dir("a{bogus}b-{id}", "n", 7);
+        assert_eq!(dir, "ab-7");
+    }
+
+    #[test]
+    fn dir_named_after_task_folder_plus_suffix() {
+        // template without {id} gets the id suffix appended
+        assert_eq!(render_output_dir("{name}", "snap", 9), "snap-9");
+    }
+
+    #[test]
+    fn display_name_is_sanitized() {
+        assert_eq!(sanitize_display_name("a/b\\c:d*e"), "abcde");
+        assert_eq!(render_output_dir("{name}-{id}", "../../evil", 3), "evil-3");
+    }
+
+    #[test]
+    fn long_names_are_capped() {
+        let long = "x".repeat(200);
+        let dir = render_output_dir("{name}", &long, 1);
+        // capped display + "-1" suffix
+        assert!(dir.chars().count() <= 60 + 2, "len {}", dir.chars().count());
+    }
+
+    #[test]
+    fn empty_template_disables() {
+        assert_eq!(render_output_dir("", "n", 1), "");
+    }
+}
+
 async fn register_actions(
     Path(task_id): Path<u64>,
     State(state): State<Arc<AppState>>,

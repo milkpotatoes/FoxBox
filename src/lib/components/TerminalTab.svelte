@@ -2,6 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { theme } from "$lib/stores/theme";
+  import { appSettings } from "$lib/stores/settings";
 
   let {
     id,
@@ -165,8 +166,8 @@
 
       term = new Terminal({
         theme: getTermTheme(),
-        fontFamily: "'CaskaydiaCove NFM', monospace",
-        fontSize: 14,
+        fontFamily: `'${$appSettings.appearance.terminal_font || "CaskaydiaCove NFM"}', monospace`,
+        fontSize: $appSettings.appearance.terminal_font_size || 14,
         lineHeight: 1.2,
         cursorBlink: true,
         cursorStyle: "block",

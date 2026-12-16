@@ -1085,9 +1085,7 @@ async fn spawn_pty(app: tauri::AppHandle, rows: u16, cols: u16, command: Option<
         CommandBuilder::new(&shell)
     };
     cmd.env("TERM", "xterm-256color");
-    for (k, v) in settings::proxy_env(&settings::current()) {
-        cmd.env(k, v);
-    }
+    settings::current().write_proxy(&mut cmd);
 
     #[cfg(unix)]
     {
@@ -1280,7 +1278,7 @@ async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result
     if !uncached.is_empty() {
         let app_bg = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let agent = settings::http_agent(&settings::current());
+            let agent = settings::current().http_agent();
             let agent = &agent;
             let batch_size = 5;
             for chunk in uncached.chunks(batch_size) {
@@ -2518,8 +2516,24 @@ async fn run_task(
 
     // Force unbuffered output for Python scripts (stdout is piped, not a TTY)
     cmd.env("PYTHONUNBUFFERED", "1");
-    for (k, v) in settings::proxy_env(&settings::current()) {
-        cmd.env(k, v);
+    settings::current().write_proxy(&mut cmd);
+
+    // Output template: pre-create a named folder and export it for scripts
+    // (settings.json output.folder_template; empty = script-provided path).
+    {
+        let tmpl = settings::current().output.folder_template.clone();
+        if !tmpl.is_empty() {
+            let disp = schema.get("name").and_then(|v| v.as_str()).unwrap_or(&template_id);
+            let dir = api_server::render_output_dir(&tmpl, disp, task_id);
+            let base = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|p| p.join("data").join("output")))
+                .unwrap_or_else(|| std::path::PathBuf::from("data/output"));
+            let full = base.join(&dir);
+            if std::fs::create_dir_all(&full).is_ok() {
+                cmd.env("FOXBOX_OUTPUT_DIR", &full);
+            }
+        }
     }
 
     // Pass params as JSON via env var for scripts that want structured access
@@ -2805,7 +2819,7 @@ pub fn run() {
             app.manage(packs_arc.clone());
 
             // App settings: preload cache from settings.json
-            settings::put(&settings::load(app.handle()));
+            settings::init(app.handle());
 
             // Start the task API server (share icon cache for /icon/ endpoint)
             let ws_map = Arc::new(Mutex::new(HashMap::new()));
