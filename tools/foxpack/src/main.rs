@@ -50,10 +50,22 @@ fn run() -> Result<(), String> {
     let mut allow_exec = false;
     let mut sandbox = String::from("auto");
     let mut sandbox_bin = String::from("bwrap");
+    let mut extra_args: Vec<String> = Vec::new();
+    let mut extra_env: Vec<(String, String)> = Vec::new();
     let mut i = 1;
     while i < argv.len() {
         match argv[i].as_str() {
             "--allow-exec" => allow_exec = true,
+            "--arg" => {
+                i += 1;
+                extra_args.push(argv.get(i).cloned().ok_or("--arg needs a value")?);
+            }
+            "--env" => {
+                i += 1;
+                let kv = argv.get(i).cloned().ok_or("--env needs K=V")?;
+                let (k, v) = kv.split_once('=').ok_or("--env expects KEY=VALUE")?;
+                extra_env.push((k.to_string(), v.to_string()));
+            }
             "--sandbox" => {
                 i += 1;
                 sandbox = argv.get(i).cloned().ok_or("--sandbox needs a value")?;
@@ -103,7 +115,7 @@ fn run() -> Result<(), String> {
                 eprintln!("foxpack: EXEC_CONFIRM required — {pack} is an executable icon pack; rerun with --allow-exec");
                 std::process::exit(EXIT_CONFIRM);
             }
-            emit_from_exec(&path, &sandbox, &sandbox_bin, &mut w)
+            emit_from_exec(&path, &sandbox, &sandbox_bin, &extra_args, &extra_env, &mut w)
         }
         Kind::Unknown => {
             if looks_like_tar(&path) {
@@ -471,7 +483,14 @@ fn emit_from_map(map: BTreeMap<String, Vec<u8>>, w: &mut impl Write) -> Result<(
 /// Executable pack adapter. The pack binary must support:
 ///   <pack> --foxpack-list   -> JSONL {"bundle":..,"sha256"?:..,"mime"?:..,"app_name"?:..}
 ///   <pack> --foxpack-get <bundle> -> raw icon bytes on stdout
-fn emit_from_exec(pack: &Path, sandbox: &str, sandbox_bin: &str, w: &mut impl Write) -> Result<(), String> {
+fn emit_from_exec(
+    pack: &Path,
+    sandbox: &str,
+    sandbox_bin: &str,
+    extra_args: &[String],
+    extra_env: &[(String, String)],
+    w: &mut impl Write,
+) -> Result<(), String> {
     let abs = pack.absolutize()?;
     let use_sandbox = match sandbox {
         "off" => false,
@@ -499,8 +518,13 @@ fn emit_from_exec(pack: &Path, sandbox: &str, sandbox_bin: &str, w: &mut impl Wr
                 "--setenv",
                 "HOME",
                 "/tmp",
-                "--ro-bind",
             ]);
+            // bwrap runs --clearenv; forward explicit vars via --setenv
+            // (must appear before the final "--" command separator).
+            for (k, v) in extra_env {
+                c.args(["--setenv", k, v]);
+            }
+            c.args(["--ro-bind"]);
             c.arg(&abs);
             c.arg("/pack");
             for d in ["/usr", "/bin", "/lib", "/lib64", "/etc"] {
@@ -510,10 +534,15 @@ fn emit_from_exec(pack: &Path, sandbox: &str, sandbox_bin: &str, w: &mut impl Wr
             }
             c.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--", "/pack"]);
             c.args(args);
+            c.args(extra_args);
             c
         } else {
             let mut c = Command::new(&abs);
             c.args(args);
+            c.args(extra_args);
+            for (k, v) in extra_env {
+                c.env(k, v);
+            }
             c
         }
     };

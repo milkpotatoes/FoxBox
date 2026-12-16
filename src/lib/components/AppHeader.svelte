@@ -2,6 +2,7 @@
   import Icon from "./Icon.svelte";
   import FoxLogo from "./FoxLogo.svelte";
   import { theme, setTheme } from "$lib/stores/theme";
+  import { settingsOpen } from "$lib/stores/settings";
   const version = "v0.1.0";
 </script>
 
@@ -12,6 +13,9 @@
     <span style="color: var(--text-muted); font-size: 12px;">FoxBox</span>
   </div>
   <div class="header-right">
+    <button class="gear" onclick={() => settingsOpen.set(true)} title="设置" aria-label="设置">
+      <Icon name="settings" size={16} />
+    </button>
     <button
       class="theme-switch"
       class:light={$theme === "light"}
@@ -30,6 +34,21 @@
 </header>
 
 <style>
+  .gear {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+  .gear:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary, #ddd);
+  }
   .theme-switch {
     position: relative;
     display: flex;

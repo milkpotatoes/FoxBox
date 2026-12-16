@@ -1,3 +1,25 @@
+/** Icon-pack registry entry (mirrors Rust PackDef; "type" is the serde tag) */
+export interface PackDef {
+  name: string;
+  type: "archive" | "executable" | "command";
+  res_path: string;
+  exe_path: string;
+  command: string[];
+  args: string[];
+  env: Record<string, string>;
+  allow_exec: boolean;
+  enabled: boolean;
+  added_at: number;
+  bundles: number;
+}
+
+export interface PackResult {
+  name: string;
+  status: "ok" | "disabled" | "missing" | "needs_confirmation" | "error";
+  bundles?: number;
+  error?: string;
+}
+
 export interface DeviceInfo {
   id: string;
   name: string;

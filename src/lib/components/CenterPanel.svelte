@@ -3,10 +3,11 @@
   import { showToast } from "$lib/stores/toast";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
-  import type { AppInfo } from "$lib/types";
+  import type { AppInfo, PackDef, PackResult } from "$lib/types";
   import Icon from "./Icon.svelte";
   import FoxLogo from "./FoxLogo.svelte";
   import { open, confirm } from "@tauri-apps/plugin-dialog";
+  import { settingsOpen } from "$lib/stores/settings";
 
   let searchQuery = $state("");
   let searchInput: HTMLInputElement | undefined = $state();
@@ -91,11 +92,6 @@
   // Keyed by device ID. Persists across device selection changes.
   const appCache = new Map<string, AppInfo[]>();
 
-  interface PackResult {
-    requires_confirmation?: boolean;
-    bundles?: number; overlay_total?: number; blacklisted?: number; cleared?: number;
-  }
-
   // Build icon URL from the HTTP API endpoint. Returns empty string if API port not ready.
   function iconUrl(bundleName: string): string {
     const port = $apiPort;
@@ -123,12 +119,10 @@
     return `--mono-bg: hsl(${hue}, 42%, 40%); --mono-bg2: hsl(${(hue + 24) % 360}, 48%, 52%)`;
   }
 
-  // Add an icon pack through the foxpack companion binary (unified carrier
-  // dispatch: directory / zip / tar / tar.gz / executable pack). The pack
-  // becomes a live overlay — icons are served from memory, never copied into
-  // the SQLite cache. Executable packs need explicit user consent (the
-  // backend returns requires_confirmation until re-invoked with allowExec).
-  async function addIconPack(kind: "file" | "dir") {
+  // Quick-add a pack through the registry API: get -> append def -> set.
+  // An archive def pointing at an executable comes back as
+  // needs_confirmation -> explicit consent -> resubmit as executable kind.
+  async function quickAddPack(kind: "file" | "dir") {
     try {
       const picked = kind === "file"
         ? await open({
@@ -141,23 +135,46 @@
             title: "选择图标包目录（需包含 manifest.json 与 icons/）",
           });
       if (!picked) return;
-      let r = await invoke<PackResult>("add_icon_pack", { path: String(picked), allowExec: false });
-      if (r.requires_confirmation) {
-        const name = String(picked).split(/[\\/]/).pop() || "图标包";
+      const p = String(picked).replace(/[\\/]+$/, "");
+      const cur = await invoke<{ packs: PackDef[] }>("get_icon_packs");
+      const base = p.split(/[\\/]/).pop() || "pack";
+      const name = cur.packs.some((x) => x.name === base) ? `${base}-${cur.packs.length + 1}` : base;
+      const def: PackDef = {
+        name,
+        type: "archive",
+        res_path: p,
+        exe_path: "",
+        command: [],
+        args: [],
+        env: {},
+        allow_exec: true,
+        enabled: true,
+        added_at: Math.floor(Date.now() / 1000),
+        bundles: 0,
+      };
+      let r = await invoke<{ results: PackResult[]; overlay_total: number }>("set_icon_packs", { packs: [...cur.packs, def] });
+      if (r.results.some((x) => x.status === "needs_confirmation" && x.name === name)) {
         const ok = await confirm(
-          `“${name}” 是可执行图标包：加载将以你的用户权限运行该程序（系统装有 bwrap 时会自动沙箱化）。\n\n仅添加你信任且已合法获取的包。`,
-          { kind: "warning", title: "可执行图标包 — 安全确认", okLabel: "运行并加载", cancelLabel: "取消" },
+          `“${name}” 是执行型图标包：加载将以你的用户权限运行（系统装有 bwrap 时会自动沙箱化）。\n\n仅加载你信任且已合法获取的包。`,
+          { kind: "warning", title: "可执行图标包 — 安全确认", okLabel: "信任并加载", cancelLabel: "取消" },
         );
-        if (!ok) return;
-        r = await invoke<PackResult>("add_icon_pack", { path: String(picked), allowExec: true });
+        if (ok) {
+          const conv: PackDef = { ...def, type: "executable", exe_path: def.res_path, res_path: "" };
+          r = await invoke("set_icon_packs", { packs: [...cur.packs, conv] });
+        } else {
+          r = await invoke("set_icon_packs", { packs: cur.packs });
+          return;
+        }
       }
-      const parts = [`本包 ${r.bundles ?? 0} 个`, `覆盖层共 ${r.overlay_total ?? 0} 个`];
-      if (r.blacklisted) parts.push(`黑名单共 ${r.blacklisted}`);
-      showToast("图标包已加载（内存覆盖，不写入数据库）", parts.join(","), "success");
-      // Re-query cache/pack presence so overlay icons render immediately.
+      const mine = r.results.find((x) => x.name === name);
+      if (mine?.status === "ok") {
+        showToast("图标包已加载（内存覆盖，不写入数据库）", `${name}: ${mine.bundles} 个，覆盖层共 ${r.overlay_total}`, "success");
+      } else if (mine) {
+        showToast("图标包加载失败", `${name}: ${mine.status}${mine.error ? " — " + mine.error : ""}`, "error");
+      }
       fetchIconsInBackground();
     } catch (e) {
-      showToast("图标包加载失败", String(e), "error");
+      showToast("图标包操作失败", String(e), "error");
     }
   }
 
@@ -168,8 +185,8 @@
         { kind: "warning", title: "清除图标包覆盖层", okLabel: "清除", cancelLabel: "取消" },
       );
       if (!ok) return;
-      const r = await invoke<{ cleared?: number }>("clear_icon_packs");
-      showToast("图标包覆盖层已清除", `移除 ${r.cleared ?? 0} 个内存图标`, "info");
+      await invoke("set_icon_packs", { packs: [] });
+      showToast("图标包覆盖层已清除", "注册表与内存覆盖均已卸载", "info");
       fetchIconsInBackground();
     } catch (e) {
       showToast("清除失败", String(e), "error");
@@ -790,13 +807,17 @@
                 <span>显示系统应用</span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-item" onclick={() => { menuOpen = false; addIconPack("file"); }}>
+              <button class="menu-item" onclick={() => { menuOpen = false; quickAddPack("file"); }}>
                 <Icon name="folder_zip" size={16} />
                 <span>加载图标包 (文件)</span>
               </button>
-              <button class="menu-item" onclick={() => { menuOpen = false; addIconPack("dir"); }}>
+              <button class="menu-item" onclick={() => { menuOpen = false; quickAddPack("dir"); }}>
                 <Icon name="folder_open" size={16} />
                 <span>加载图标包 (目录)</span>
+              </button>
+              <button class="menu-item" onclick={() => { menuOpen = false; settingsOpen.set(true); }}>
+                <Icon name="tune" size={16} />
+                <span>图标包设置…</span>
               </button>
               <button class="menu-item" onclick={() => { menuOpen = false; clearIconPacks(); }}>
                 <Icon name="layers_clear" size={16} />

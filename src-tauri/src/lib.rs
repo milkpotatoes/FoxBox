@@ -1345,34 +1345,68 @@ fn resolve_foxpack() -> Result<std::path::PathBuf, String> {
     Err("foxpack not found ($FOXBOX_FOXPACK, exe dir, PATH). Build it with: cargo build --release -p foxpack --manifest-path src-tauri/Cargo.toml".to_string())
 }
 
-/// Live overlay of icon packs. Pack icons are deliberately NOT written to
-/// the SQLite cache: the pack file remains the single copy of the assets,
-/// and unregistering a pack leaves no residue on disk. The registry
-/// (app_data_dir/icon_packs.json) persists only paths and the user's exec
-/// decisions — never icon bytes.
+/// Declarative icon-pack registration (launcher-style config):
+/// `type` selects the provider kind, per-kind source fields locate the pack
+/// (res_path / exe_path / command), env + args are forwarded to the provider.
+/// Only paths & decisions are persisted; pack icons are served from memory
+/// and NEVER written to the SQLite cache.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PackDef {
+    pub name: String,
+    /// "archive": foxpack reads a zip/tar/tar.gz/dir.
+    /// "executable": pack binary implementing the foxpack list/get protocol.
+    /// "command": argv speaking the JSONL event stream on stdout directly.
+    #[serde(rename = "type", default = "default_pack_type")]
+    pub kind: String,
+    /// archive: pack file or directory path.
+    #[serde(default)]
+    pub res_path: String,
+    /// executable: pack binary path.
+    #[serde(default)]
+    pub exe_path: String,
+    /// command: full argv (argv[0] is the program, rest are fixed args).
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// extra args appended to the provider invocation.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// environment for the provider process (overlays the inherited env).
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// user's exec consent for executable/command kinds.
+    #[serde(default)]
+    pub allow_exec: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub added_at: i64,
+    /// icon count from the last successful load (informational).
+    #[serde(default)]
+    pub bundles: usize,
+}
+
+fn default_pack_type() -> String {
+    "archive".into()
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Live overlay of icon packs. Registry order = priority (later wins).
 #[derive(Default)]
 struct PackStore {
-    /// bundle -> (bytes, mime, app_name). Later ingests override earlier ones
-    /// (registry order = priority, launcher-style last-wins).
+    /// bundle -> (bytes, mime, app_name)
     icons: HashMap<String, (Vec<u8>, String, String)>,
     /// Pack-scope blacklist (bundle -> reason); suppresses market re-fetch.
     blacklist: HashMap<String, String>,
-    /// Registered packs in load order.
-    packs: Vec<PackEntry>,
+    /// Registered packs (enabled or not) in priority order.
+    packs: Vec<PackDef>,
     bytes_total: u64,
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct PackEntry {
-    path: String,
-    #[serde(default)]
-    allow_exec: bool,
-    added_at: i64,
-    bundles: usize,
 }
 
 const PACK_MAX_ENTRIES: usize = 20_000;
 const PACK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const PACK_TIMEOUT_MS: u64 = 60_000;
 
 impl PackStore {
     fn get(&self, bundle: &str) -> Option<(&[u8], &str, &str)> {
@@ -1400,15 +1434,130 @@ impl PackStore {
     }
 }
 
-/// Run foxpack against a pack path, returning the raw process output.
-fn spawn_foxpack(path: &str, allow_exec: bool) -> Result<std::process::Output, String> {
-    let foxpack = resolve_foxpack()?;
-    let mut cmd = std::process::Command::new(&foxpack);
-    cmd.arg(path);
-    if allow_exec {
-        cmd.arg("--allow-exec");
+/// Spawn the foxpack companion binary for a pack source path.
+fn foxpack_for(path: &str) -> Result<std::process::Command, String> {
+    let fx = resolve_foxpack()?;
+    let mut c = std::process::Command::new(fx);
+    c.arg(path);
+    Ok(c)
+}
+
+/// Run a "command"-kind provider directly, capturing stdout with a wall
+/// clock timeout (thread + recv_timeout; no external crate).
+fn run_cmd_capped(argv: &[String], env: &HashMap<String, String>) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    for (k, v) in env {
+        cmd.env(k, v);
     }
-    cmd.output().map_err(|e| format!("spawn foxpack: {e}"))
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", argv[0]))?;
+    let mut pipe = child.stdout.take().ok_or("no stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() as u64 > PACK_MAX_BYTES {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(PACK_TIMEOUT_MS);
+    let buf = loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("provider timed out".into());
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(b) => break b,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = child.kill();
+                return Err("provider reader died".into());
+            }
+        }
+    };
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("provider exited with {status}"));
+    }
+    Ok(buf)
+}
+
+enum PackRun {
+    /// stdout bytes carrying the JSONL event stream
+    Stream(Vec<u8>),
+    /// provider is an executable pack without consent (foxpack exit 42, or
+    /// executable/command kind with allow_exec=false)
+    NeedsConfirm,
+    /// source path does not exist
+    Missing,
+}
+
+/// Execute one pack definition and return its raw event stream.
+fn run_pack_def(def: &PackDef) -> Result<PackRun, String> {
+    match def.kind.as_str() {
+        "archive" => {
+            if def.res_path.is_empty() || !std::path::Path::new(&def.res_path).exists() {
+                return Ok(PackRun::Missing);
+            }
+            let out = foxpack_for(&def.res_path)?.output().map_err(|e| e.to_string())?;
+            if out.status.code() == Some(42) {
+                return Ok(PackRun::NeedsConfirm); // file is actually executable
+            }
+            if !out.status.success() {
+                return Err(format!("foxpack exited with {}", out.status));
+            }
+            Ok(PackRun::Stream(out.stdout))
+        }
+        "executable" => {
+            if !def.allow_exec {
+                return Ok(PackRun::NeedsConfirm);
+            }
+            if def.exe_path.is_empty() || !std::path::Path::new(&def.exe_path).exists() {
+                return Ok(PackRun::Missing);
+            }
+            let mut c = foxpack_for(&def.exe_path)?;
+            c.arg("--allow-exec");
+            for a in &def.args {
+                c.args(["--arg", a]);
+            }
+            for (k, v) in &def.env {
+                c.args(["--env", &format!("{k}={v}")]);
+            }
+            let out = c.output().map_err(|e| e.to_string())?;
+            if out.status.code() == Some(42) {
+                return Ok(PackRun::NeedsConfirm);
+            }
+            if !out.status.success() {
+                return Err(format!("foxpack exited with {}", out.status));
+            }
+            Ok(PackRun::Stream(out.stdout))
+        }
+        "command" => {
+            if !def.allow_exec {
+                return Ok(PackRun::NeedsConfirm);
+            }
+            let mut argv = def.command.clone();
+            if argv.is_empty() || argv[0].trim().is_empty() {
+                return Err("command kind requires argv".into());
+            }
+            argv.extend(def.args.iter().cloned());
+            Ok(PackRun::Stream(run_cmd_capped(&argv, &def.env)?))
+        }
+        other => Err(format!("unknown pack type: {other}")),
+    }
 }
 
 /// Ingest foxpack's JSONL event stream into the overlay store. Pure
@@ -1430,7 +1579,7 @@ fn ingest_pack_events(src: impl std::io::Read, store: &mut PackStore) -> Result<
         match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(e) => return Err(format!("foxpack stream: {e}")),
+            Err(e) => return Err(format!("provider stream: {e}")),
         }
         let line = line.trim();
         if line.is_empty() || !line.starts_with('{') {
@@ -1504,127 +1653,130 @@ fn ingest_pack_events(src: impl std::io::Read, store: &mut PackStore) -> Result<
 /// Persist registered packs (paths + decisions only) to the registry.
 fn save_pack_registry(app: &tauri::AppHandle, store: &PackStore) {
     let Ok(dir) = app.path().app_data_dir() else { return };
-    let entries: Vec<&PackEntry> = store.packs.iter().collect();
+    let entries: Vec<&PackDef> = store.packs.iter().collect();
     if let Ok(j) = serde_json::to_string_pretty(&entries) {
         let _ = std::fs::write(dir.join("icon_packs.json"), j);
     }
 }
 
-/// Add (or replace) an icon pack via the foxpack proxy. The pack becomes a
-/// live memory overlay — icons are served from it but never copied into the
-/// SQLite cache. Executable packs come back as requires_confirmation until
-/// the UI re-invokes with allow_exec.
-#[tauri::command]
-async fn add_icon_pack(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<Mutex<PackStore>>>,
-    path: String,
-    allow_exec: Option<bool>,
-) -> Result<serde_json::Value, String> {
-    let allow = allow_exec.unwrap_or(false);
-    let packs_arc = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let output = spawn_foxpack(&path, allow)?;
-        if output.status.code() == Some(42) {
-            return Ok(serde_json::json!({ "requires_confirmation": true }));
+/// Validate + dedup names, then (re)build the overlay from defs in order.
+/// Returns per-def results: {name, status: ok|disabled|missing|
+/// needs_confirmation|error, bundles?, error?}. Disabled defs stay registered.
+fn apply_pack_defs(app: &tauri::AppHandle, store: &mut PackStore, defs: Vec<PackDef>) -> Vec<serde_json::Value> {
+    let mut results = Vec::new();
+    store.clear();
+
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut defs = defs;
+    for d in &mut defs {
+        d.name = d.name.trim().to_string();
+        if d.name.is_empty() {
+            d.name = std::path::Path::new(if d.kind == "command" { "" } else { &d.res_path })
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::path::Path::new(&d.exe_path)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                })
+                .unwrap_or_else(|| format!("pack-{}", store.packs.len() + 1));
         }
-        for line in String::from_utf8_lossy(&output.stderr).lines() {
-            eprintln!("[foxpack] {line}");
+        if let Some(n) = seen.get(&d.name).copied() {
+            d.name = format!("{} ({})", d.name, n + 1);
         }
-        if !output.status.success() {
-            return Err(format!("foxpack exited with {}", output.status));
+        *seen.entry(d.name.clone()).or_insert(0) += 1;
+
+        if !d.enabled {
+            d.bundles = 0;
+            store.packs.push(d.clone());
+            results.push(serde_json::json!({"name": d.name, "status": "disabled"}));
+            continue;
         }
-        let mut store = packs_arc.lock().map_err(|e| e.to_string())?;
-        // Re-adding the same path replaces the previous registration.
-        store.packs.retain(|p| p.path != path);
-        let bundles = ingest_pack_events(std::io::Cursor::new(output.stdout), &mut store)?;
-        let added_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        store.packs.push(PackEntry { path: path.clone(), allow_exec: allow, added_at, bundles });
-        save_pack_registry(&app, &store);
-        eprintln!("[FoxBox] Icon pack add {path}: {bundles} bundles (overlay {} total)", store.icons.len());
-        Ok(serde_json::json!({
-            "bundles": bundles,
-            "overlay_total": store.icons.len(),
-            "blacklisted": store.blacklist.len(),
-        }))
-    })
-    .await
-    .map_err(|e| format!("pack task failed: {e}"))?
+        match run_pack_def(d) {
+            Ok(PackRun::Stream(bytes)) => match ingest_pack_events(std::io::Cursor::new(bytes), store) {
+                Ok(n) => {
+                    d.bundles = n;
+                    store.packs.push(d.clone());
+                    results.push(serde_json::json!({"name": d.name, "status": "ok", "bundles": n}));
+                }
+                Err(e) => results.push(serde_json::json!({"name": d.name, "status": "error", "error": e})),
+            },
+            Ok(PackRun::NeedsConfirm) => {
+                store.packs.push(d.clone());
+                results.push(serde_json::json!({"name": d.name, "status": "needs_confirmation"}));
+            }
+            Ok(PackRun::Missing) => {
+                store.packs.push(d.clone());
+                results.push(serde_json::json!({"name": d.name, "status": "missing"}));
+            }
+            Err(e) => results.push(serde_json::json!({"name": d.name, "status": "error", "error": e})),
+        }
+    }
+    save_pack_registry(app, store);
+    results
 }
 
-/// Unregister all packs: clears the memory overlay and the registry.
-/// Nothing to undo in the cache — pack icons were never stored there.
+/// List registered packs and overlay stats (settings page).
 #[tauri::command]
-async fn clear_icon_packs(
-    app: tauri::AppHandle,
+async fn get_icon_packs(
     state: tauri::State<'_, Arc<Mutex<PackStore>>>,
 ) -> Result<serde_json::Value, String> {
-    let packs_arc = state.inner().clone();
-    let n = tauri::async_runtime::spawn_blocking(move || {
-        let mut store = packs_arc.lock().map_err(|e| e.to_string())?;
-        let n = store.icons.len();
-        store.clear();
-        save_pack_registry(&app, &store);
-        Ok::<usize, String>(n)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    Ok(serde_json::json!({ "cleared": n }))
+    let store = state.lock().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "packs": store.packs,
+        "overlay_total": store.icons.len(),
+        "blacklisted": store.blacklist.len(),
+        "bytes_total": store.bytes_total,
+    }))
 }
 
-/// (Re)load all registered packs from the registry. Blocking; intended for a
-/// spawn_blocking warm-up at startup. Missing paths are kept in the registry
-/// (removable media) but skipped; exec uses the stored allow_exec decision.
+/// Replace the registry and rebuild the overlay. The settings UI round-trips
+/// the whole list here (edit/remove/reorder/add all = one apply).
+#[tauri::command]
+async fn set_icon_packs(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<Mutex<PackStore>>>,
+    packs: Vec<PackDef>,
+) -> Result<serde_json::Value, String> {
+    let packs_arc = state.inner().clone();
+    let results = tauri::async_runtime::spawn_blocking(move || {
+        let mut store = packs_arc.lock().map_err(|e| e.to_string())?;
+        Ok::<Vec<serde_json::Value>, String>(apply_pack_defs(&app, &mut store, packs))
+    })
+    .await
+    .map_err(|e| format!("pack task failed: {e}"))??;
+    let store = state.lock().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "results": results,
+        "overlay_total": store.icons.len(),
+    }))
+}
+
+/// Startup warm-up: read registry, reload enabled packs via providers.
 fn reload_packs(app: &tauri::AppHandle, store_arc: &Arc<Mutex<PackStore>>) -> serde_json::Value {
     let Ok(dir) = app.path().app_data_dir() else {
-        return serde_json::json!({ "loaded": 0, "missing": 0 });
+        return serde_json::json!({ "loaded": 0, "missing": 0, "confirm": 0 });
     };
     let raw = match std::fs::read_to_string(dir.join("icon_packs.json")) {
         Ok(r) => r,
-        Err(_) => return serde_json::json!({ "loaded": 0, "missing": 0 }),
+        Err(_) => return serde_json::json!({ "loaded": 0, "missing": 0, "confirm": 0 }),
     };
-    let entries: Vec<PackEntry> = serde_json::from_str(&raw).unwrap_or_default();
-    let mut loaded = 0usize;
-    let mut missing = 0usize;
+    let defs: Vec<PackDef> = serde_json::from_str(&raw).unwrap_or_default();
+    if defs.is_empty() {
+        return serde_json::json!({ "loaded": 0, "missing": 0, "confirm": 0 });
+    }
     let mut store = match store_arc.lock() {
         Ok(s) => s,
-        Err(_) => return serde_json::json!({ "loaded": 0, "missing": 0 }),
+        Err(_) => return serde_json::json!({ "loaded": 0, "missing": 0, "confirm": 0 }),
     };
-    store.clear();
-    for mut e in entries {
-        if !std::path::Path::new(&e.path).exists() {
-            e.bundles = 0;
-            missing += 1;
-            store.packs.push(e);
-            continue;
-        }
-        match spawn_foxpack(&e.path, e.allow_exec) {
-            Ok(out) if out.status.success() => match ingest_pack_events(std::io::Cursor::new(out.stdout), &mut store) {
-                Ok(n) => {
-                    e.bundles = n;
-                    store.packs.push(e);
-                    loaded += 1;
-                }
-                Err(err) => eprintln!("[FoxBox] pack {}: {err}", e.path),
-            },
-            Ok(out) if out.status.code() == Some(42) => {
-                eprintln!("[FoxBox] pack {} needs re-confirmation (exec not allowed)", e.path);
-            }
-            Ok(out) => eprintln!("[FoxBox] pack {}: foxpack exited {}", e.path, out.status),
-            Err(err) => eprintln!("[FoxBox] pack {}: {err}", e.path),
-        }
-    }
-    drop(store);
-    if missing > 0 {
-        save_pack_registry(app, &store_arc.lock().unwrap());
-    }
-    eprintln!("[FoxBox] icon packs warm-up: loaded {loaded}, missing {missing}");
-    serde_json::json!({ "loaded": loaded, "missing": missing })
+    let results = apply_pack_defs(app, &mut store, defs);
+    let loaded = results.iter().filter(|r| r["status"] == "ok").count();
+    let missing = results.iter().filter(|r| r["status"] == "missing").count();
+    let confirm = results.iter().filter(|r| r["status"] == "needs_confirmation").count();
+    eprintln!("[FoxBox] icon packs warm-up: loaded {loaded}, missing {missing}, need-confirm {confirm}");
+    serde_json::json!({ "loaded": loaded, "missing": missing, "confirm": confirm })
 }
-
 #[cfg(test)]
 mod pack_overlay_tests {
     use super::*;
@@ -2588,8 +2740,8 @@ pub fn run() {
             kill_pty,
             get_pty_process_name,
             fetch_icons,
-            add_icon_pack,
-            clear_icon_packs,
+            get_icon_packs,
+            set_icon_packs,
             list_task_templates,
             read_task_entry,
             get_api_port,
