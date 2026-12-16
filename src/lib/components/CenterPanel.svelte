@@ -91,10 +91,9 @@
   // Keyed by device ID. Persists across device selection changes.
   const appCache = new Map<string, AppInfo[]>();
 
-  interface SeedImportStats {
+  interface PackResult {
     requires_confirmation?: boolean;
-    imported?: number; skipped_existing?: number; missing_files?: number;
-    bad_checksum?: number; blacklisted?: number;
+    bundles?: number; overlay_total?: number; blacklisted?: number; cleared?: number;
   }
 
   // Build icon URL from the HTTP API endpoint. Returns empty string if API port not ready.
@@ -124,11 +123,12 @@
     return `--mono-bg: hsl(${hue}, 42%, 40%); --mono-bg2: hsl(${(hue + 24) % 360}, 48%, 52%)`;
   }
 
-  // Import an icon pack through the foxpack companion binary (unified
-  // carrier dispatch: directory / zip / tar / tar.gz / executable pack).
-  // Executable packs come back as requires_confirmation -> explicit user
-  // consent -> second call with allowExec. FoxBox itself never parses packs.
-  async function importIconSeed(kind: "file" | "dir") {
+  // Add an icon pack through the foxpack companion binary (unified carrier
+  // dispatch: directory / zip / tar / tar.gz / executable pack). The pack
+  // becomes a live overlay — icons are served from memory, never copied into
+  // the SQLite cache. Executable packs need explicit user consent (the
+  // backend returns requires_confirmation until re-invoked with allowExec).
+  async function addIconPack(kind: "file" | "dir") {
     try {
       const picked = kind === "file"
         ? await open({
@@ -141,29 +141,38 @@
             title: "选择图标包目录（需包含 manifest.json 与 icons/）",
           });
       if (!picked) return;
-      let r = await invoke<SeedImportStats>("import_icon_seed", { path: String(picked), allowExec: false });
+      let r = await invoke<PackResult>("add_icon_pack", { path: String(picked), allowExec: false });
       if (r.requires_confirmation) {
         const name = String(picked).split(/[\\/]/).pop() || "图标包";
         const ok = await confirm(
-          `“${name}” 是可执行图标包：导入将以你的用户权限运行该程序（系统装有 bwrap 时会自动沙箱化）。\n\n仅导入你信任且已合法获取的包。`,
-          { kind: "warning", title: "可执行图标包 — 安全确认", okLabel: "运行并导入", cancelLabel: "取消" },
+          `“${name}” 是可执行图标包：加载将以你的用户权限运行该程序（系统装有 bwrap 时会自动沙箱化）。\n\n仅添加你信任且已合法获取的包。`,
+          { kind: "warning", title: "可执行图标包 — 安全确认", okLabel: "运行并加载", cancelLabel: "取消" },
         );
         if (!ok) return;
-        r = await invoke<SeedImportStats>("import_icon_seed", { path: String(picked), allowExec: true });
+        r = await invoke<PackResult>("add_icon_pack", { path: String(picked), allowExec: true });
       }
-      const parts = [`新增 ${r.imported ?? 0}`, `已有跳过 ${r.skipped_existing ?? 0}`];
-      if (r.blacklisted) parts.push(`黑名单 +${r.blacklisted}`);
-      if (r.missing_files) parts.push(`缺文件 ${r.missing_files}`);
-      if (r.bad_checksum) parts.push(`校验失败 ${r.bad_checksum}`);
-      showToast(
-        "图标包导入",
-        parts.join(","),
-        (r.missing_files ?? 0) > 0 || (r.bad_checksum ?? 0) > 0 ? "warn" : "success",
-      );
-      // Re-apply cache state so newly imported icons render immediately.
+      const parts = [`本包 ${r.bundles ?? 0} 个`, `覆盖层共 ${r.overlay_total ?? 0} 个`];
+      if (r.blacklisted) parts.push(`黑名单共 ${r.blacklisted}`);
+      showToast("图标包已加载（内存覆盖，不写入数据库）", parts.join(","), "success");
+      // Re-query cache/pack presence so overlay icons render immediately.
       fetchIconsInBackground();
     } catch (e) {
-      showToast("图标包导入失败", String(e), "error");
+      showToast("图标包加载失败", String(e), "error");
+    }
+  }
+
+  async function clearIconPacks() {
+    try {
+      const ok = await confirm(
+        "将卸载所有已注册的图标包并清空内存覆盖层（SQLite 缓存不受影响，因为 pack 图标从未入库）。",
+        { kind: "warning", title: "清除图标包覆盖层", okLabel: "清除", cancelLabel: "取消" },
+      );
+      if (!ok) return;
+      const r = await invoke<{ cleared?: number }>("clear_icon_packs");
+      showToast("图标包覆盖层已清除", `移除 ${r.cleared ?? 0} 个内存图标`, "info");
+      fetchIconsInBackground();
+    } catch (e) {
+      showToast("清除失败", String(e), "error");
     }
   }
 
@@ -366,6 +375,17 @@
       );
     })();
     return () => { unlistenIconLoaded?.(); };
+  });
+
+  // Startup pack warm-up finished -> re-query presence so overlay icons show
+  let unlistenPacksLoaded: (() => void) | undefined;
+  $effect(() => {
+    (async () => {
+      unlistenPacksLoaded = await listen("icon-packs-loaded", () => {
+        fetchIconsInBackground();
+      });
+    })();
+    return () => { unlistenPacksLoaded?.(); };
   });
 
   // Filtered & sorted apps
@@ -770,13 +790,17 @@
                 <span>显示系统应用</span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-item" onclick={() => { menuOpen = false; importIconSeed("file"); }}>
+              <button class="menu-item" onclick={() => { menuOpen = false; addIconPack("file"); }}>
                 <Icon name="folder_zip" size={16} />
-                <span>导入图标包 (文件)</span>
+                <span>加载图标包 (文件)</span>
               </button>
-              <button class="menu-item" onclick={() => { menuOpen = false; importIconSeed("dir"); }}>
+              <button class="menu-item" onclick={() => { menuOpen = false; addIconPack("dir"); }}>
                 <Icon name="folder_open" size={16} />
-                <span>导入图标目录</span>
+                <span>加载图标包 (目录)</span>
+              </button>
+              <button class="menu-item" onclick={() => { menuOpen = false; clearIconPacks(); }}>
+                <Icon name="layers_clear" size={16} />
+                <span>清除图标包覆盖层</span>
               </button>
             </div>
           {/if}

@@ -34,6 +34,9 @@ pub struct AppState {
     pub app: tauri::AppHandle,
     pub ws_map: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>>,
     pub icon_cache: Arc<Mutex<IconCache>>,
+    /// Live icon-pack overlay; takes precedence over the DB at serve time.
+    /// Pack icons are deliberately never persisted into the SQLite cache.
+    pub packs: Arc<Mutex<crate::PackStore>>,
 }
 
 // ── Request / response types ──────────────────────────────────
@@ -123,6 +126,17 @@ async fn serve_icon(
     Path(bundle_name): Path<String>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
+    // Pack overlay first: an explicitly chosen pack wins over device-fetched
+    // defaults (launcher semantics). Falls back to the SQLite cache.
+    {
+        let packs = state.packs.lock().unwrap();
+        if let Some((bytes, mime, _)) = packs.get(&bundle_name) {
+            return (
+                [(axum::http::header::CONTENT_TYPE, mime.to_string())],
+                bytes.to_vec(),
+            ).into_response();
+        }
+    }
     let cache = state.icon_cache.lock().unwrap();
     match cache.get_blob(&bundle_name) {
         Some((blob, mime)) => (
@@ -187,11 +201,13 @@ pub async fn start(
     app: tauri::AppHandle,
     ws_map: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>>,
     icon_cache: Arc<Mutex<IconCache>>,
+    packs: Arc<Mutex<crate::PackStore>>,
 ) -> u16 {
     let state = Arc::new(AppState {
         app,
         ws_map,
         icon_cache,
+        packs,
     });
 
     let router = Router::new()

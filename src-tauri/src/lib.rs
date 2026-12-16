@@ -1250,15 +1250,19 @@ struct IconResult {
 async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result<Vec<IconResult>, String> {
     // First pass: check cache for all bundles (quick, only reads DB)
     let cache = app.state::<Arc<Mutex<IconCache>>>();
+    let packs = app.state::<Arc<Mutex<PackStore>>>();
     let (results, uncached) = {
         let guard = cache.lock().map_err(|e| e.to_string())?;
+        let pg = packs.lock().map_err(|e| e.to_string())?;
         let mut results: Vec<IconResult> = Vec::new();
         let mut uncached: Vec<String> = Vec::new();
         for bundle in &bundle_names {
-            let (_, app_name) = guard.get(bundle);
-            // get_blob checks if a real icon blob exists
-            let cached = guard.get_blob(bundle).is_some();
-            let blacklisted = guard.is_blacklisted(bundle);
+            let (_, db_name) = guard.get(bundle);
+            // pack overlay wins for presence & display name
+            let in_pack = pg.get(bundle).is_some();
+            let cached = in_pack || guard.get_blob(bundle).is_some();
+            let app_name = pg.app_name(bundle).map(str::to_string).unwrap_or(db_name);
+            let blacklisted = pg.is_blacklisted(bundle) || guard.is_blacklisted(bundle);
             results.push(IconResult {
                 bundle_name: bundle.clone(),
                 cached,
@@ -1270,7 +1274,7 @@ async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result
             }
         }
         (results, uncached)
-    }; // guard dropped here
+    }; // guards dropped here
 
     // Spawn background task for uncached icons
     if !uncached.is_empty() {
@@ -1341,17 +1345,84 @@ fn resolve_foxpack() -> Result<std::path::PathBuf, String> {
     Err("foxpack not found ($FOXBOX_FOXPACK, exe dir, PATH). Build it with: cargo build --release -p foxpack --manifest-path src-tauri/Cargo.toml".to_string())
 }
 
-/// Ingest foxpack's normalized JSONL event stream and apply it to the cache.
-/// Pure (reader-injected) so it can be unit-tested without spawning a process.
-/// Trust anchors enforced here (not assumed from foxpack): sha256 from the
-/// manifest, fill-only semantics, entry caps, mime normalization.
-fn ingest_seed_events(src: impl std::io::Read, cache: &IconCache) -> Result<serde_json::Value, String> {
+/// Live overlay of icon packs. Pack icons are deliberately NOT written to
+/// the SQLite cache: the pack file remains the single copy of the assets,
+/// and unregistering a pack leaves no residue on disk. The registry
+/// (app_data_dir/icon_packs.json) persists only paths and the user's exec
+/// decisions — never icon bytes.
+#[derive(Default)]
+struct PackStore {
+    /// bundle -> (bytes, mime, app_name). Later ingests override earlier ones
+    /// (registry order = priority, launcher-style last-wins).
+    icons: HashMap<String, (Vec<u8>, String, String)>,
+    /// Pack-scope blacklist (bundle -> reason); suppresses market re-fetch.
+    blacklist: HashMap<String, String>,
+    /// Registered packs in load order.
+    packs: Vec<PackEntry>,
+    bytes_total: u64,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PackEntry {
+    path: String,
+    #[serde(default)]
+    allow_exec: bool,
+    added_at: i64,
+    bundles: usize,
+}
+
+const PACK_MAX_ENTRIES: usize = 20_000;
+const PACK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+impl PackStore {
+    fn get(&self, bundle: &str) -> Option<(&[u8], &str, &str)> {
+        self.icons
+            .get(bundle)
+            .map(|(b, m, n)| (b.as_slice(), m.as_str(), n.as_str()))
+    }
+
+    fn app_name(&self, bundle: &str) -> Option<&str> {
+        self.icons
+            .get(bundle)
+            .map(|(_, _, n)| n.as_str())
+            .filter(|n| !n.is_empty())
+    }
+
+    fn is_blacklisted(&self, bundle: &str) -> bool {
+        self.blacklist.contains_key(bundle)
+    }
+
+    fn clear(&mut self) {
+        self.icons.clear();
+        self.blacklist.clear();
+        self.packs.clear();
+        self.bytes_total = 0;
+    }
+}
+
+/// Run foxpack against a pack path, returning the raw process output.
+fn spawn_foxpack(path: &str, allow_exec: bool) -> Result<std::process::Output, String> {
+    let foxpack = resolve_foxpack()?;
+    let mut cmd = std::process::Command::new(&foxpack);
+    cmd.arg(path);
+    if allow_exec {
+        cmd.arg("--allow-exec");
+    }
+    cmd.output().map_err(|e| format!("spawn foxpack: {e}"))
+}
+
+/// Ingest foxpack's JSONL event stream into the overlay store. Pure
+/// (reader-injected) so it can be unit-tested without spawning a process.
+/// Enforced here: sha256 against the manifest, entry/byte caps, mime
+/// normalization. Returns the number of icon events received.
+fn ingest_pack_events(src: impl std::io::Read, store: &mut PackStore) -> Result<usize, String> {
     use base64::Engine;
     use std::io::BufRead;
     use sha2::{Digest, Sha256};
+
     let mut entries: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-    let mut delivered = 0usize;
-    let (mut imported, mut skipped, mut bad_hash, mut blacklisted, mut missing) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut received = 0usize;
+    let mut overflowed = false;
 
     let mut reader = std::io::BufReader::new(src);
     loop {
@@ -1369,8 +1440,8 @@ fn ingest_seed_events(src: impl std::io::Read, cache: &IconCache) -> Result<serd
         match ev.get("event").and_then(|v| v.as_str()).unwrap_or("") {
             "manifest" => {
                 if let Some(map) = ev.get("entries").and_then(|v| v.as_object()) {
-                    if map.len() > 20_000 {
-                        return Err("manifest too large".into());
+                    if map.len() > PACK_MAX_ENTRIES {
+                        return Err("pack manifest too large".into());
                     }
                     entries = map.clone();
                 }
@@ -1378,153 +1449,229 @@ fn ingest_seed_events(src: impl std::io::Read, cache: &IconCache) -> Result<serd
             "icon" => {
                 let Some(bundle) = ev.get("bundle").and_then(|v| v.as_str()) else { continue };
                 let Some(data) = ev.get("data").and_then(|v| v.as_str()) else { continue };
-                delivered += 1;
+                received += 1;
+                if overflowed {
+                    continue;
+                }
                 let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
-                    bad_hash += 1;
                     continue;
                 };
                 let meta = entries.get(bundle);
                 if let Some(expect) = meta.and_then(|m| m.get("sha256")).and_then(|v| v.as_str()) {
                     let got = format!("{:x}", Sha256::digest(&bytes));
                     if !got.eq_ignore_ascii_case(expect) {
-                        bad_hash += 1;
-                        continue;
+                        continue; // silently drop tampered/corrupt entries
                     }
                 }
-                if cache.get_blob(bundle).is_some() {
-                    skipped += 1;
+                let len = bytes.len() as u64;
+                if store.bytes_total + len > PACK_MAX_BYTES || store.icons.len() >= PACK_MAX_ENTRIES {
+                    overflowed = true;
+                    eprintln!("[FoxBox] icon pack overlay caps reached; dropping remaining icons");
                     continue;
                 }
                 let mime = meta
                     .and_then(|m| m.get("mime"))
                     .and_then(|v| v.as_str())
                     .filter(|m| !m.is_empty() && *m != "application/octet-stream")
-                    .unwrap_or("image/png");
-                let name = meta.and_then(|m| m.get("app_name")).and_then(|v| v.as_str()).unwrap_or("");
-                // put() is INSERT OR REPLACE — preserve an existing app name
-                // when the seed entry carries none.
-                let app_name = if name.is_empty() { cache.get(bundle).1 } else { name.to_string() };
-                cache.put(bundle, Some(&bytes), mime, &app_name);
-                imported += 1;
+                    .unwrap_or("image/png")
+                    .to_string();
+                let name = meta
+                    .and_then(|m| m.get("app_name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(old) = store.icons.insert(bundle.to_string(), (bytes, mime, name)) {
+                    store.bytes_total -= old.0.len() as u64;
+                }
+                store.bytes_total += len;
             }
             "blacklist" => {
                 if let Some(map) = ev.get("map").and_then(|v| v.as_object()) {
                     for (bundle, reason) in map {
-                        if cache.conn.execute(
-                            "INSERT OR IGNORE INTO blacklist (bundle_name, reason) VALUES (?1, ?2)",
-                            rusqlite::params![bundle, reason.as_str().unwrap_or("")],
-                        ).is_ok() {
-                            blacklisted += 1;
-                        }
+                        store
+                            .blacklist
+                            .insert(bundle.clone(), reason.as_str().unwrap_or("").to_string());
                     }
                 }
             }
-            "done" => {
-                missing = ev.get("missing_files").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            }
+            "done" => {}
             _ => {}
         }
     }
-    // Entries never delivered by foxpack count as missing files.
-    missing += entries.len().saturating_sub(delivered);
-    Ok(serde_json::json!({
-        "imported": imported,
-        "skipped_existing": skipped,
-        "missing_files": missing,
-        "bad_checksum": bad_hash,
-        "blacklisted": blacklisted,
-    }))
+    Ok(received)
 }
 
-/// Import an icon pack via the foxpack companion binary. FoxBox never parses
-/// pack formats itself: foxpack normalizes directory / zip / tar / tar.gz /
-/// executable packs into a JSONL event stream that is validated and applied
-/// here. Executable packs need a second call with allow_exec=true after the
-/// UI confirms (foxpack exits 42 otherwise).
+/// Persist registered packs (paths + decisions only) to the registry.
+fn save_pack_registry(app: &tauri::AppHandle, store: &PackStore) {
+    let Ok(dir) = app.path().app_data_dir() else { return };
+    let entries: Vec<&PackEntry> = store.packs.iter().collect();
+    if let Ok(j) = serde_json::to_string_pretty(&entries) {
+        let _ = std::fs::write(dir.join("icon_packs.json"), j);
+    }
+}
+
+/// Add (or replace) an icon pack via the foxpack proxy. The pack becomes a
+/// live memory overlay — icons are served from it but never copied into the
+/// SQLite cache. Executable packs come back as requires_confirmation until
+/// the UI re-invokes with allow_exec.
 #[tauri::command]
-async fn import_icon_seed(
-    state: tauri::State<'_, Arc<Mutex<IconCache>>>,
+async fn add_icon_pack(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<Mutex<PackStore>>>,
     path: String,
     allow_exec: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    let foxpack = resolve_foxpack()?;
     let allow = allow_exec.unwrap_or(false);
-    let log_target = path.clone();
-    let cache_arc = state.inner().clone();
-    let stats = tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new(&foxpack);
-        cmd.arg(&path);
-        if allow {
-            cmd.arg("--allow-exec");
-        }
-        let output = cmd.output().map_err(|e| format!("spawn foxpack: {e}"))?;
+    let packs_arc = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let output = spawn_foxpack(&path, allow)?;
         if output.status.code() == Some(42) {
             return Ok(serde_json::json!({ "requires_confirmation": true }));
         }
-        if !output.stderr.is_empty() {
-            for line in String::from_utf8_lossy(&output.stderr).lines() {
-                eprintln!("[foxpack] {line}");
-            }
+        for line in String::from_utf8_lossy(&output.stderr).lines() {
+            eprintln!("[foxpack] {line}");
         }
         if !output.status.success() {
             return Err(format!("foxpack exited with {}", output.status));
         }
-        let cache = cache_arc.lock().map_err(|e| e.to_string())?;
-        ingest_seed_events(std::io::Cursor::new(output.stdout), &cache)
+        let mut store = packs_arc.lock().map_err(|e| e.to_string())?;
+        // Re-adding the same path replaces the previous registration.
+        store.packs.retain(|p| p.path != path);
+        let bundles = ingest_pack_events(std::io::Cursor::new(output.stdout), &mut store)?;
+        let added_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        store.packs.push(PackEntry { path: path.clone(), allow_exec: allow, added_at, bundles });
+        save_pack_registry(&app, &store);
+        eprintln!("[FoxBox] Icon pack add {path}: {bundles} bundles (overlay {} total)", store.icons.len());
+        Ok(serde_json::json!({
+            "bundles": bundles,
+            "overlay_total": store.icons.len(),
+            "blacklisted": store.blacklist.len(),
+        }))
     })
     .await
-    .map_err(|e| format!("import task failed: {e}"))??;
-    eprintln!("[FoxBox] Icon pack import from {log_target}: {stats}");
-    Ok(stats)
+    .map_err(|e| format!("pack task failed: {e}"))?
+}
+
+/// Unregister all packs: clears the memory overlay and the registry.
+/// Nothing to undo in the cache — pack icons were never stored there.
+#[tauri::command]
+async fn clear_icon_packs(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<Mutex<PackStore>>>,
+) -> Result<serde_json::Value, String> {
+    let packs_arc = state.inner().clone();
+    let n = tauri::async_runtime::spawn_blocking(move || {
+        let mut store = packs_arc.lock().map_err(|e| e.to_string())?;
+        let n = store.icons.len();
+        store.clear();
+        save_pack_registry(&app, &store);
+        Ok::<usize, String>(n)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(serde_json::json!({ "cleared": n }))
+}
+
+/// (Re)load all registered packs from the registry. Blocking; intended for a
+/// spawn_blocking warm-up at startup. Missing paths are kept in the registry
+/// (removable media) but skipped; exec uses the stored allow_exec decision.
+fn reload_packs(app: &tauri::AppHandle, store_arc: &Arc<Mutex<PackStore>>) -> serde_json::Value {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return serde_json::json!({ "loaded": 0, "missing": 0 });
+    };
+    let raw = match std::fs::read_to_string(dir.join("icon_packs.json")) {
+        Ok(r) => r,
+        Err(_) => return serde_json::json!({ "loaded": 0, "missing": 0 }),
+    };
+    let entries: Vec<PackEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    let mut loaded = 0usize;
+    let mut missing = 0usize;
+    let mut store = match store_arc.lock() {
+        Ok(s) => s,
+        Err(_) => return serde_json::json!({ "loaded": 0, "missing": 0 }),
+    };
+    store.clear();
+    for mut e in entries {
+        if !std::path::Path::new(&e.path).exists() {
+            e.bundles = 0;
+            missing += 1;
+            store.packs.push(e);
+            continue;
+        }
+        match spawn_foxpack(&e.path, e.allow_exec) {
+            Ok(out) if out.status.success() => match ingest_pack_events(std::io::Cursor::new(out.stdout), &mut store) {
+                Ok(n) => {
+                    e.bundles = n;
+                    store.packs.push(e);
+                    loaded += 1;
+                }
+                Err(err) => eprintln!("[FoxBox] pack {}: {err}", e.path),
+            },
+            Ok(out) if out.status.code() == Some(42) => {
+                eprintln!("[FoxBox] pack {} needs re-confirmation (exec not allowed)", e.path);
+            }
+            Ok(out) => eprintln!("[FoxBox] pack {}: foxpack exited {}", e.path, out.status),
+            Err(err) => eprintln!("[FoxBox] pack {}: {err}", e.path),
+        }
+    }
+    drop(store);
+    if missing > 0 {
+        save_pack_registry(app, &store_arc.lock().unwrap());
+    }
+    eprintln!("[FoxBox] icon packs warm-up: loaded {loaded}, missing {missing}");
+    serde_json::json!({ "loaded": loaded, "missing": missing })
 }
 
 #[cfg(test)]
-mod seed_import_tests {
+mod pack_overlay_tests {
     use super::*;
     use sha2::Digest as _;
 
-    #[test]
-    fn ingest_applies_verifies_and_skips() {
-        let db = std::env::temp_dir().join(format!("foxbox-seed-test-{}-{}.db", std::process::id(), line!()));
-        let _ = std::fs::remove_file(&db);
-        let cache = IconCache::new(&db).expect("cache db");
+    fn icon_entry(bytes: &[u8]) -> (String, String) {
+        (
+            format!("{:x}", sha2::Sha256::digest(bytes)),
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+        )
+    }
 
-        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
-        let sha = format!("{:x}", sha2::Sha256::digest(&png));
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-        let bad64 = base64::engine::general_purpose::STANDARD.encode(b"wrong bytes");
+    #[test]
+    fn overlay_serves_in_memory_and_validates() {
+        let mut store = PackStore::default();
+        let (sha1, b64_1) = icon_entry(b"icon-a");
+        let (sha2v, b64_2) = icon_entry(b"icon-b");
         let stream = format!(
             concat!(
-                "{{\"event\":\"manifest\",\"entries\":{{\"com.ok\":{{\"file\":\"icons/ok.png\",\"sha256\":\"{sha}\",\"mime\":\"image/png\",\"app_name\":\"好应用\"}},",
-                "\"com.bad\":{{\"file\":\"icons/bad.png\",\"sha256\":\"{sha}\"}},\"com.dup\":{{\"file\":\"icons/dup.png\",\"sha256\":\"{sha}\"}}}}}}\n",
-                "{{\"event\":\"icon\",\"bundle\":\"com.ok\",\"data\":\"{b64}\"}}\n",
-                "{{\"event\":\"icon\",\"bundle\":\"com.bad\",\"data\":\"{bad64}\"}}\n",
-                "{{\"event\":\"icon\",\"bundle\":\"com.dup\",\"data\":\"{b64}\"}}\n",
-                "{{\"event\":\"blacklist\",\"map\":{{\"com.junk\":\"nope\"}}}}\n",
-                "{{\"event\":\"done\",\"total\":3,\"sent\":3,\"missing_files\":0}}\n",
+                "{{\"event\":\"manifest\",\"entries\":{{\"com.a\":{{\"file\":\"x\",\"sha256\":\"{sha1}\",\"mime\":\"image/png\",\"app_name\":\"A\"}},",
+                "\"com.b\":{{\"file\":\"y\",\"sha256\":\"{sha2v}\"}},\"com.tamper\":{{\"file\":\"z\",\"sha256\":\"0000\"}}}}}}\n",
+                "{{\"event\":\"icon\",\"bundle\":\"com.a\",\"data\":\"{b64_1}\"}}\n",
+                "{{\"event\":\"icon\",\"bundle\":\"com.b\",\"data\":\"{b64_2}\"}}\n",
+                "{{\"event\":\"icon\",\"bundle\":\"com.tamper\",\"data\":\"AAAA\"}}\n",
+                "{{\"event\":\"blacklist\",\"map\":{{\"com.zzz\":\"nope\"}}}}\n",
+                "{{\"event\":\"done\"}}\n",
             ),
-            sha = sha, b64 = b64, bad64 = bad64
+            sha1 = sha1, sha2v = sha2v, b64_1 = b64_1, b64_2 = b64_2
         );
+        let n = ingest_pack_events(stream.as_bytes(), &mut store).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(store.get("com.a").unwrap().1, "image/png");
+        assert_eq!(store.get("com.a").unwrap().2, "A");
+        assert_eq!(store.app_name("com.b"), None); // empty names hidden
+        assert!(store.get("com.tamper").is_none(), "bad sha256 must be rejected");
+        assert!(store.is_blacklisted("com.zzz"));
 
-        let stats = ingest_seed_events(stream.as_bytes(), &cache).expect("ingest");
-        assert_eq!(stats["imported"], 2);
-        assert_eq!(stats["bad_checksum"], 1);
-        assert_eq!(stats["skipped_existing"], 0);
-        assert_eq!(stats["blacklisted"], 1);
-        assert_eq!(stats["missing_files"], 0);
-        assert_eq!(cache.get("com.ok").1, "好应用");
-        assert!(cache.get_blob("com.bad").is_none());
-        assert!(cache.is_blacklisted("com.junk"));
-
-        // second ingest: delivered rows already cached -> skipped_existing
-        let stats2 = ingest_seed_events(stream.as_bytes(), &cache).expect("ingest 2");
-        assert_eq!(stats2["imported"], 0);
-        assert_eq!(stats2["skipped_existing"], 2);
-
-        let _ = std::fs::remove_file(&db);
+        // second pack overrides a bundle (last-wins overlay semantics)
+        let (sha3, b64_3) = icon_entry(b"icon-a2");
+        let stream2 = format!(
+            "{{\"event\":\"manifest\",\"entries\":{{\"com.a\":{{\"file\":\"x\",\"sha256\":\"{sha3}\"}}}}}}\n{{\"event\":\"icon\",\"bundle\":\"com.a\",\"data\":\"{b64_3}\"}}\n"
+        );
+        ingest_pack_events(stream2.as_bytes(), &mut store).unwrap();
+        assert_eq!(store.get("com.a").unwrap().0, b"icon-a2");
+        assert!(store.bytes_total > 0);
     }
 }
-
 /// Resolve the tasks directory.
 ///
 /// Search order:
@@ -2441,7 +2588,8 @@ pub fn run() {
             kill_pty,
             get_pty_process_name,
             fetch_icons,
-            import_icon_seed,
+            add_icon_pack,
+            clear_icon_packs,
             list_task_templates,
             read_task_entry,
             get_api_port,
@@ -2493,15 +2641,29 @@ pub fn run() {
             let icon_cache_arc = Arc::new(Mutex::new(icon_cache));
             app.manage(icon_cache_arc.clone());
 
+            // Icon pack overlay (live, never persisted to the DB)
+            let packs_arc = Arc::new(std::sync::Mutex::new(PackStore::default()));
+            app.manage(packs_arc.clone());
+
             // Start the task API server (share icon cache for /icon/ endpoint)
             let ws_map = Arc::new(Mutex::new(HashMap::new()));
             let ws_map_clone = ws_map.clone();
             let app_handle_for_server = app.handle().clone();
+            let packs_for_server = packs_arc.clone();
 
             let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
 
+            // Warm-up: reload registered icon packs (spawn foxpack) off the
+            // main thread; the frontend refreshes on the completion event.
+            let app_for_packs = app.handle().clone();
+            let packs_for_load = packs_arc.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let stats = reload_packs(&app_for_packs, &packs_for_load);
+                let _ = app_for_packs.emit("icon-packs-loaded", stats);
+            });
+
             tauri::async_runtime::spawn(async move {
-                let port = api_server::start(app_handle_for_server, ws_map_clone, icon_cache_arc).await;
+                let port = api_server::start(app_handle_for_server, ws_map_clone, icon_cache_arc, packs_for_server).await;
                 let _ = port_tx.send(port);
             });
 
