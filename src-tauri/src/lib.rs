@@ -1317,157 +1317,116 @@ async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result
     Ok(results)
 }
 
-/// Import an icon seed pack into the user's icon cache. Accepts either a
-/// directory (manifest.json + icons/) or a .zip container with the same
-/// layout. Fills only entries without real icon data; user-fetched icons
-/// are never overwritten. Entry paths are validated against directory
-/// escape; zip payloads are streamed (never extracted to disk) with
-/// per-entry and total size caps.
-#[tauri::command]
-async fn import_icon_seed(
-    state: tauri::State<'_, Arc<Mutex<IconCache>>>,
-    path: String,
-) -> Result<serde_json::Value, String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-
-    const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024; // per icon
-    const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
-
-    let root = std::path::PathBuf::from(&path);
-    let is_zip = root.is_file()
-        && root
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("zip"))
-            .unwrap_or(false);
-
-    let mut zip_ar: Option<zip::ZipArchive<std::fs::File>> = if is_zip {
-        let f = std::fs::File::open(&root)
-            .map_err(|e| format!("Failed to open {}: {e}", root.display()))?;
-        Some(zip::ZipArchive::new(f).map_err(|e| format!("Invalid zip archive: {e}"))?)
-    } else {
-        None
-    };
-
-    let manifest_raw: String = if let Some(z) = zip_ar.as_mut() {
-        let rf = z
-            .by_name("manifest.json")
-            .map_err(|_| "zip archive is missing manifest.json".to_string())?;
-        let mut s = String::new();
-        rf.take(MAX_MANIFEST_BYTES)
-            .read_to_string(&mut s)
-            .map_err(|e| format!("Failed to read manifest.json: {e}"))?;
-        s
-    } else {
-        let manifest_path = root.join("manifest.json");
-        std::fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?
-    };
-    let manifest: serde_json::Value =
-        serde_json::from_str(&manifest_raw).map_err(|e| format!("Invalid manifest.json: {e}"))?;
-    let entries = manifest
-        .get("entries")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| "manifest.json has no \"entries\" object".to_string())?;
-    if entries.len() > 20_000 {
-        return Err(format!("manifest too large: {} entries", entries.len()));
+/// Locate the foxpack companion binary: explicit env override, next to the
+/// executable (dev build and portable layout), then PATH.
+fn resolve_foxpack() -> Result<std::path::PathBuf, String> {
+    const NAME: &str = if cfg!(windows) { "foxpack.exe" } else { "foxpack" };
+    if let Ok(p) = std::env::var("FOXBOX_FOXPACK") {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_file() {
+            return Ok(pb);
+        }
     }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let pb = dir.join(NAME);
+            if pb.is_file() {
+                return Ok(pb);
+            }
+        }
+    }
+    if let Ok(pb) = which::which(NAME) {
+        return Ok(pb);
+    }
+    Err("foxpack not found ($FOXBOX_FOXPACK, exe dir, PATH). Build it with: cargo build --release -p foxpack --manifest-path src-tauri/Cargo.toml".to_string())
+}
 
-    let cache = state.lock().map_err(|e| e.to_string())?;
-    let (mut imported, mut skipped, mut missing, mut bad_hash) = (0usize, 0usize, 0usize, 0usize);
+/// Ingest foxpack's normalized JSONL event stream and apply it to the cache.
+/// Pure (reader-injected) so it can be unit-tested without spawning a process.
+/// Trust anchors enforced here (not assumed from foxpack): sha256 from the
+/// manifest, fill-only semantics, entry caps, mime normalization.
+fn ingest_seed_events(src: impl std::io::Read, cache: &IconCache) -> Result<serde_json::Value, String> {
+    use base64::Engine;
+    use std::io::BufRead;
+    use sha2::{Digest, Sha256};
+    let mut entries: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let mut delivered = 0usize;
+    let (mut imported, mut skipped, mut bad_hash, mut blacklisted, mut missing) = (0usize, 0usize, 0usize, 0usize, 0usize);
 
-    for (bundle, meta) in entries {
-        let Some(file) = meta.get("file").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let rel = std::path::Path::new(file);
-        if rel.is_absolute()
-            || rel.components().any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            missing += 1;
+    let mut reader = std::io::BufReader::new(src);
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return Err(format!("foxpack stream: {e}")),
+        }
+        let line = line.trim();
+        if line.is_empty() || !line.starts_with('{') {
             continue;
         }
-        let bytes: Vec<u8> = if let Some(z) = zip_ar.as_mut() {
-            // Names come from the validated manifest only — arbitrary zip
-            // entries are never opened, so extraction cannot escape anything.
-            let Ok(rf) = z.by_name(&rel.to_string_lossy().replace('\\', "/")) else {
-                missing += 1;
-                continue;
-            };
-            if rf.size() > MAX_ENTRY_BYTES {
-                missing += 1;
-                continue;
-            }
-            let mut v = Vec::new();
-            if rf.take(MAX_ENTRY_BYTES + 1).read_to_end(&mut v).is_err() || v.len() as u64 > MAX_ENTRY_BYTES {
-                missing += 1;
-                continue;
-            }
-            v
-        } else {
-            match std::fs::read(root.join(rel)) {
-                Ok(b) => b,
-                Err(_) => {
-                    missing += 1;
-                    continue;
+        let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        match ev.get("event").and_then(|v| v.as_str()).unwrap_or("") {
+            "manifest" => {
+                if let Some(map) = ev.get("entries").and_then(|v| v.as_object()) {
+                    if map.len() > 20_000 {
+                        return Err("manifest too large".into());
+                    }
+                    entries = map.clone();
                 }
             }
-        };
-        if let Some(expect) = meta.get("sha256").and_then(|v| v.as_str()) {
-            let got = format!("{:x}", Sha256::digest(&bytes));
-            if !got.eq_ignore_ascii_case(expect) {
-                bad_hash += 1;
-                continue;
+            "icon" => {
+                let Some(bundle) = ev.get("bundle").and_then(|v| v.as_str()) else { continue };
+                let Some(data) = ev.get("data").and_then(|v| v.as_str()) else { continue };
+                delivered += 1;
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+                    bad_hash += 1;
+                    continue;
+                };
+                let meta = entries.get(bundle);
+                if let Some(expect) = meta.and_then(|m| m.get("sha256")).and_then(|v| v.as_str()) {
+                    let got = format!("{:x}", Sha256::digest(&bytes));
+                    if !got.eq_ignore_ascii_case(expect) {
+                        bad_hash += 1;
+                        continue;
+                    }
+                }
+                if cache.get_blob(bundle).is_some() {
+                    skipped += 1;
+                    continue;
+                }
+                let mime = meta
+                    .and_then(|m| m.get("mime"))
+                    .and_then(|v| v.as_str())
+                    .filter(|m| !m.is_empty() && *m != "application/octet-stream")
+                    .unwrap_or("image/png");
+                let name = meta.and_then(|m| m.get("app_name")).and_then(|v| v.as_str()).unwrap_or("");
+                // put() is INSERT OR REPLACE — preserve an existing app name
+                // when the seed entry carries none.
+                let app_name = if name.is_empty() { cache.get(bundle).1 } else { name.to_string() };
+                cache.put(bundle, Some(&bytes), mime, &app_name);
+                imported += 1;
             }
-        }
-        if cache.get_blob(bundle).is_some() {
-            skipped += 1;
-            continue;
-        }
-        let mime = meta
-            .get("mime")
-            .and_then(|v| v.as_str())
-            .filter(|m| !m.is_empty() && *m != "application/octet-stream")
-            .unwrap_or("image/png");
-        let name = meta.get("app_name").and_then(|v| v.as_str()).unwrap_or("");
-        // put() is INSERT OR REPLACE — preserve an existing app name when the
-        // seed entry carries none (negative-cache rows keep fetched names).
-        let app_name = if name.is_empty() { cache.get(bundle).1 } else { name.to_string() };
-        cache.put(bundle, Some(&bytes), mime, &app_name);
-        imported += 1;
-    }
-
-    let mut blacklisted = 0usize;
-    let bl_raw: Option<String> = if let Some(z) = zip_ar.as_mut() {
-        z.by_name("blacklist.json")
-            .ok()
-            .and_then(|rf| {
-                let mut s = String::new();
-                rf.take(1024 * 1024).read_to_string(&mut s).ok().map(|_| s)
-            })
-    } else {
-        std::fs::read_to_string(root.join("blacklist.json")).ok()
-    };
-    if let Some(raw) = bl_raw {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(map) = v.as_object() {
-                for (bundle, reason) in map {
-                    if cache.conn.execute(
-                        "INSERT OR IGNORE INTO blacklist (bundle_name, reason) VALUES (?1, ?2)",
-                        rusqlite::params![bundle, reason.as_str().unwrap_or("")],
-                    ).is_ok() {
-                        blacklisted += 1;
+            "blacklist" => {
+                if let Some(map) = ev.get("map").and_then(|v| v.as_object()) {
+                    for (bundle, reason) in map {
+                        if cache.conn.execute(
+                            "INSERT OR IGNORE INTO blacklist (bundle_name, reason) VALUES (?1, ?2)",
+                            rusqlite::params![bundle, reason.as_str().unwrap_or("")],
+                        ).is_ok() {
+                            blacklisted += 1;
+                        }
                     }
                 }
             }
+            "done" => {
+                missing = ev.get("missing_files").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            }
+            _ => {}
         }
     }
-
-    eprintln!(
-        "[FoxBox] Seed import from {}: {} imported, {} skipped, {} missing, {} bad checksum, {} blacklist rows",
-        path, imported, skipped, missing, bad_hash, blacklisted
-    );
+    // Entries never delivered by foxpack count as missing files.
+    missing += entries.len().saturating_sub(delivered);
     Ok(serde_json::json!({
         "imported": imported,
         "skipped_existing": skipped,
@@ -1475,6 +1434,95 @@ async fn import_icon_seed(
         "bad_checksum": bad_hash,
         "blacklisted": blacklisted,
     }))
+}
+
+/// Import an icon pack via the foxpack companion binary. FoxBox never parses
+/// pack formats itself: foxpack normalizes directory / zip / tar / tar.gz /
+/// executable packs into a JSONL event stream that is validated and applied
+/// here. Executable packs need a second call with allow_exec=true after the
+/// UI confirms (foxpack exits 42 otherwise).
+#[tauri::command]
+async fn import_icon_seed(
+    state: tauri::State<'_, Arc<Mutex<IconCache>>>,
+    path: String,
+    allow_exec: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let foxpack = resolve_foxpack()?;
+    let allow = allow_exec.unwrap_or(false);
+    let log_target = path.clone();
+    let cache_arc = state.inner().clone();
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(&foxpack);
+        cmd.arg(&path);
+        if allow {
+            cmd.arg("--allow-exec");
+        }
+        let output = cmd.output().map_err(|e| format!("spawn foxpack: {e}"))?;
+        if output.status.code() == Some(42) {
+            return Ok(serde_json::json!({ "requires_confirmation": true }));
+        }
+        if !output.stderr.is_empty() {
+            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                eprintln!("[foxpack] {line}");
+            }
+        }
+        if !output.status.success() {
+            return Err(format!("foxpack exited with {}", output.status));
+        }
+        let cache = cache_arc.lock().map_err(|e| e.to_string())?;
+        ingest_seed_events(std::io::Cursor::new(output.stdout), &cache)
+    })
+    .await
+    .map_err(|e| format!("import task failed: {e}"))??;
+    eprintln!("[FoxBox] Icon pack import from {log_target}: {stats}");
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod seed_import_tests {
+    use super::*;
+    use sha2::Digest as _;
+
+    #[test]
+    fn ingest_applies_verifies_and_skips() {
+        let db = std::env::temp_dir().join(format!("foxbox-seed-test-{}-{}.db", std::process::id(), line!()));
+        let _ = std::fs::remove_file(&db);
+        let cache = IconCache::new(&db).expect("cache db");
+
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let sha = format!("{:x}", sha2::Sha256::digest(&png));
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let bad64 = base64::engine::general_purpose::STANDARD.encode(b"wrong bytes");
+        let stream = format!(
+            concat!(
+                "{{\"event\":\"manifest\",\"entries\":{{\"com.ok\":{{\"file\":\"icons/ok.png\",\"sha256\":\"{sha}\",\"mime\":\"image/png\",\"app_name\":\"好应用\"}},",
+                "\"com.bad\":{{\"file\":\"icons/bad.png\",\"sha256\":\"{sha}\"}},\"com.dup\":{{\"file\":\"icons/dup.png\",\"sha256\":\"{sha}\"}}}}}}\n",
+                "{{\"event\":\"icon\",\"bundle\":\"com.ok\",\"data\":\"{b64}\"}}\n",
+                "{{\"event\":\"icon\",\"bundle\":\"com.bad\",\"data\":\"{bad64}\"}}\n",
+                "{{\"event\":\"icon\",\"bundle\":\"com.dup\",\"data\":\"{b64}\"}}\n",
+                "{{\"event\":\"blacklist\",\"map\":{{\"com.junk\":\"nope\"}}}}\n",
+                "{{\"event\":\"done\",\"total\":3,\"sent\":3,\"missing_files\":0}}\n",
+            ),
+            sha = sha, b64 = b64, bad64 = bad64
+        );
+
+        let stats = ingest_seed_events(stream.as_bytes(), &cache).expect("ingest");
+        assert_eq!(stats["imported"], 2);
+        assert_eq!(stats["bad_checksum"], 1);
+        assert_eq!(stats["skipped_existing"], 0);
+        assert_eq!(stats["blacklisted"], 1);
+        assert_eq!(stats["missing_files"], 0);
+        assert_eq!(cache.get("com.ok").1, "好应用");
+        assert!(cache.get_blob("com.bad").is_none());
+        assert!(cache.is_blacklisted("com.junk"));
+
+        // second ingest: delivered rows already cached -> skipped_existing
+        let stats2 = ingest_seed_events(stream.as_bytes(), &cache).expect("ingest 2");
+        assert_eq!(stats2["imported"], 0);
+        assert_eq!(stats2["skipped_existing"], 2);
+
+        let _ = std::fs::remove_file(&db);
+    }
 }
 
 /// Resolve the tasks directory.

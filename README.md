@@ -104,9 +104,11 @@ npx tauri build --target x86_64-pc-windows-gnu --no-bundle   # build.rs 会把�
 
 ## 图标管理
 
-应用图标的获取链与种子包格式见 [`docs/icon-seed.md`](docs/icon-seed.md)。
-简言之：市场抓取（三方应用，自动）→ 种子包导入（应用菜单「更多操作 → 导入图标包」，
-通用本地导入能力）→ monogram 占位（兜底）。
+应用图标的获取链与包格式见 [`docs/icon-seed.md`](docs/icon-seed.md)。
+解析统一由随应用分发的 **foxpack** 代理完成（目录/zip/tar/tar.gz/可执行
+ pack，可执行包需用户显式确认并在 bwrap 可用时自动沙箱化）；FoxBox 本体
+不内嵌任何包解析逻辑。简言之：市场抓取（三方应用，自动）→ 导入图标包 →
+ monogram 占位（兑底）。
 
 ## 项目结构
 
@@ -115,6 +117,7 @@ src/                 # Svelte 前端（组件、样式、状态）
 src-tauri/           # Rust 后端（lib.rs / api_server.rs / embedded/）
 tasks/               # 内置任务（task.json + 入口脚本）
 xdb_agent/           # hdc 包装器源码与场景测试脚本
+tools/foxpack        # 图标包统一代理（src-tauri 的第二 bin，随 exe 同级产出）
 scripts/             # 辅助脚本（图标导出、仓库迁移等）
 docs/                # 文档（task-dev、task-api、icon-seed、nix-proxy-setup）
 flake.nix            # Nix 开发环境

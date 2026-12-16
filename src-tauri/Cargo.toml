@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
+autobins = false
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -16,6 +17,16 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[[bin]]
+name = "foxbox"
+path = "src/main.rs"
+
+# foxpack — unified icon-pack proxy. Shipped beside the foxbox binary so the
+# app can resolve it as an exe sibling in dev and portable layouts alike.
+[[bin]]
+name = "foxpack"
+path = "../tools/foxpack/src/main.rs"
 
 [dependencies]
 tauri = { version = "2", features = ["devtools"] }
@@ -31,6 +42,7 @@ which = "7"
 rusqlite = { version = "0.31", features = ["bundled"] }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
 ureq = "3"
 axum = { version = "0.7", features = ["ws"] }
 futures-util = "0.3"

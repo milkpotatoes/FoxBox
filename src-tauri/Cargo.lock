@@ -1257,6 +1257,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "dirs",
+ "flate2",
  "futures-util",
  "mlua",
  "portable-pty",

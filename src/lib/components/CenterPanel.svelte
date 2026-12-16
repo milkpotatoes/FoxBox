@@ -6,7 +6,7 @@
   import type { AppInfo } from "$lib/types";
   import Icon from "./Icon.svelte";
   import FoxLogo from "./FoxLogo.svelte";
-  import { open } from "@tauri-apps/plugin-dialog";
+  import { open, confirm } from "@tauri-apps/plugin-dialog";
 
   let searchQuery = $state("");
   let searchInput: HTMLInputElement | undefined = $state();
@@ -91,6 +91,12 @@
   // Keyed by device ID. Persists across device selection changes.
   const appCache = new Map<string, AppInfo[]>();
 
+  interface SeedImportStats {
+    requires_confirmation?: boolean;
+    imported?: number; skipped_existing?: number; missing_files?: number;
+    bad_checksum?: number; blacklisted?: number;
+  }
+
   // Build icon URL from the HTTP API endpoint. Returns empty string if API port not ready.
   function iconUrl(bundleName: string): string {
     const port = $apiPort;
@@ -118,35 +124,41 @@
     return `--mono-bg: hsl(${hue}, 42%, 40%); --mono-bg2: hsl(${(hue + 24) % 360}, 48%, 52%)`;
   }
 
-  // Import an icon seed pack from a user-chosen .zip container or directory
-  // (manifest.json + icons/ layout). The backend streams zips without
-  // extracting to disk.
-  async function importIconSeed(kind: "zip" | "dir") {
+  // Import an icon pack through the foxpack companion binary (unified
+  // carrier dispatch: directory / zip / tar / tar.gz / executable pack).
+  // Executable packs come back as requires_confirmation -> explicit user
+  // consent -> second call with allowExec. FoxBox itself never parses packs.
+  async function importIconSeed(kind: "file" | "dir") {
     try {
-      const picked = kind === "zip"
+      const picked = kind === "file"
         ? await open({
             multiple: false,
-            filters: [{ name: "图标包 (zip)", extensions: ["zip"] }],
-            title: "选择图标包压缩包(manifest.json + icons/ 布局)",
+            title: "选择图标包（zip / tar / tar.gz / 可执行 pack）",
           })
         : await open({
             directory: true,
             multiple: false,
-            title: "选择图标包目录(需包含 manifest.json 与 icons/)",
+            title: "选择图标包目录（需包含 manifest.json 与 icons/）",
           });
       if (!picked) return;
-      const r = await invoke<{
-        imported: number; skipped_existing: number; missing_files: number;
-        bad_checksum: number; blacklisted: number;
-      }>("import_icon_seed", { path: String(picked) });
-      const parts = [`新增 ${r.imported}`, `已有跳过 ${r.skipped_existing}`];
+      let r = await invoke<SeedImportStats>("import_icon_seed", { path: String(picked), allowExec: false });
+      if (r.requires_confirmation) {
+        const name = String(picked).split(/[\\/]/).pop() || "图标包";
+        const ok = await confirm(
+          `“${name}” 是可执行图标包：导入将以你的用户权限运行该程序（系统装有 bwrap 时会自动沙箱化）。\n\n仅导入你信任且已合法获取的包。`,
+          { kind: "warning", title: "可执行图标包 — 安全确认", okLabel: "运行并导入", cancelLabel: "取消" },
+        );
+        if (!ok) return;
+        r = await invoke<SeedImportStats>("import_icon_seed", { path: String(picked), allowExec: true });
+      }
+      const parts = [`新增 ${r.imported ?? 0}`, `已有跳过 ${r.skipped_existing ?? 0}`];
       if (r.blacklisted) parts.push(`黑名单 +${r.blacklisted}`);
       if (r.missing_files) parts.push(`缺文件 ${r.missing_files}`);
       if (r.bad_checksum) parts.push(`校验失败 ${r.bad_checksum}`);
       showToast(
         "图标包导入",
         parts.join(","),
-        r.missing_files > 0 || r.bad_checksum > 0 ? "warn" : "success",
+        (r.missing_files ?? 0) > 0 || (r.bad_checksum ?? 0) > 0 ? "warn" : "success",
       );
       // Re-apply cache state so newly imported icons render immediately.
       fetchIconsInBackground();
@@ -758,9 +770,9 @@
                 <span>显示系统应用</span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-item" onclick={() => { menuOpen = false; importIconSeed("zip"); }}>
+              <button class="menu-item" onclick={() => { menuOpen = false; importIconSeed("file"); }}>
                 <Icon name="folder_zip" size={16} />
-                <span>导入图标包 (zip)</span>
+                <span>导入图标包 (文件)</span>
               </button>
               <button class="menu-item" onclick={() => { menuOpen = false; importIconSeed("dir"); }}>
                 <Icon name="folder_open" size={16} />
