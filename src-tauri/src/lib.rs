@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 mod api_server;
 mod embedded;
+mod settings;
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use tauri::{Emitter, Manager};
@@ -705,11 +706,7 @@ impl IconCache {
 
     /// Fetch icon info from Huawei AppGallery API for a single bundle.
     /// Returns the icon URL and app name.
-    fn fetch_icon_info(bundle_name: &str) -> Option<ApiIconInfo> {
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(10)))
-            .build()
-            .new_agent();
+    fn fetch_icon_info(bundle_name: &str, agent: &ureq::Agent) -> Option<ApiIconInfo> {
         let resp = agent
             .post("https://web-drcn.hispace.dbankcloud.com/edge/webedge/appinfo")
             .content_type("application/x-www-form-urlencoded")
@@ -1088,6 +1085,9 @@ async fn spawn_pty(app: tauri::AppHandle, rows: u16, cols: u16, command: Option<
         CommandBuilder::new(&shell)
     };
     cmd.env("TERM", "xterm-256color");
+    for (k, v) in settings::proxy_env(&settings::current()) {
+        cmd.env(k, v);
+    }
 
     #[cfg(unix)]
     {
@@ -1280,10 +1280,12 @@ async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result
     if !uncached.is_empty() {
         let app_bg = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            let agent = settings::http_agent(&settings::current());
+            let agent = &agent;
             let batch_size = 5;
             for chunk in uncached.chunks(batch_size) {
                 for bundle in chunk {
-                    let info = IconCache::fetch_icon_info(bundle);
+                    let info = IconCache::fetch_icon_info(bundle, agent);
                     let (blob, mime, app_name) = match info {
                         Some(info) => {
                             let (bytes, mime) = match IconCache::download_image(&info.icon_url) {
@@ -2516,6 +2518,9 @@ async fn run_task(
 
     // Force unbuffered output for Python scripts (stdout is piped, not a TTY)
     cmd.env("PYTHONUNBUFFERED", "1");
+    for (k, v) in settings::proxy_env(&settings::current()) {
+        cmd.env(k, v);
+    }
 
     // Pass params as JSON via env var for scripts that want structured access
     cmd.env("FOXBOX_TASK_PARAMS", params.to_string());
@@ -2742,6 +2747,8 @@ pub fn run() {
             fetch_icons,
             get_icon_packs,
             set_icon_packs,
+            settings::get_settings,
+            settings::save_settings,
             list_task_templates,
             read_task_entry,
             get_api_port,
@@ -2796,6 +2803,9 @@ pub fn run() {
             // Icon pack overlay (live, never persisted to the DB)
             let packs_arc = Arc::new(std::sync::Mutex::new(PackStore::default()));
             app.manage(packs_arc.clone());
+
+            // App settings: preload cache from settings.json
+            settings::put(&settings::load(app.handle()));
 
             // Start the task API server (share icon cache for /icon/ endpoint)
             let ws_map = Arc::new(Mutex::new(HashMap::new()));

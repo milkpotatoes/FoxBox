@@ -63,6 +63,10 @@ export default defineConfig(async () => ({
 
   clearScreen: false,
 
+  define: {
+    __APP_VERSION__: JSON.stringify(process.env.npm_package_version ?? "0.1.0"),
+  },
+
   // Prevent Vite from scanning Rust target/ directory for HTML entries
   optimizeDeps: {
     exclude: ["src-tauri"],

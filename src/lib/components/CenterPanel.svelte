@@ -7,7 +7,7 @@
   import Icon from "./Icon.svelte";
   import FoxLogo from "./FoxLogo.svelte";
   import { open, confirm } from "@tauri-apps/plugin-dialog";
-  import { settingsOpen } from "$lib/stores/settings";
+  import { settingsOpen, settingsTab } from "$lib/stores/settings";
 
   let searchQuery = $state("");
   let searchInput: HTMLInputElement | undefined = $state();
@@ -815,7 +815,7 @@
                 <Icon name="folder_open" size={16} />
                 <span>加载图标包 (目录)</span>
               </button>
-              <button class="menu-item" onclick={() => { menuOpen = false; settingsOpen.set(true); }}>
+              <button class="menu-item" onclick={() => { menuOpen = false; settingsTab.set("packs"); settingsOpen.set(true); }}>
                 <Icon name="tune" size={16} />
                 <span>图标包设置…</span>
               </button>
