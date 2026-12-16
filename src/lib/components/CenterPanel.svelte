@@ -6,6 +6,7 @@
   import type { AppInfo } from "$lib/types";
   import Icon from "./Icon.svelte";
   import FoxLogo from "./FoxLogo.svelte";
+  import { open } from "@tauri-apps/plugin-dialog";
 
   let searchQuery = $state("");
   let searchInput: HTMLInputElement | undefined = $state();
@@ -95,6 +96,55 @@
     const port = $apiPort;
     if (!port) return "";
     return `http://localhost:${port}/icon/${encodeURIComponent(bundleName)}`;
+  }
+
+  // Monogram fallback: first character of the app name on a tint derived
+  // deterministically from the bundle name (stable across reloads).
+  function initialOf(name: string): string {
+    const chars = [...(name || "").trim()];
+    if (chars.length === 0) return "?";
+    const c = chars[0]!;
+    return /[a-z]/.test(c) ? c.toUpperCase() : c;
+  }
+
+  const MONO_HUES = [214, 158, 28, 342, 262, 96, 12, 190, 318, 56];
+  function monoStyle(key: string): string {
+    let h = 2166136261;
+    for (let i = 0; i < key.length; i++) {
+      h ^= key.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    const hue = MONO_HUES[h % MONO_HUES.length]!;
+    return `--mono-bg: hsl(${hue}, 42%, 40%); --mono-bg2: hsl(${(hue + 24) % 360}, 48%, 52%)`;
+  }
+
+  // Import an icon seed pack (manifest.json + icons/) from a user-chosen directory.
+  async function importIconSeed() {
+    try {
+      const dir = await open({
+        directory: true,
+        multiple: false,
+        title: "选择图标包目录(需包含 manifest.json 与 icons/)",
+      });
+      if (!dir) return;
+      const r = await invoke<{
+        imported: number; skipped_existing: number; missing_files: number;
+        bad_checksum: number; blacklisted: number;
+      }>("import_icon_seed", { dir });
+      const parts = [`新增 ${r.imported}`, `已有跳过 ${r.skipped_existing}`];
+      if (r.blacklisted) parts.push(`黑名单 +${r.blacklisted}`);
+      if (r.missing_files) parts.push(`缺文件 ${r.missing_files}`);
+      if (r.bad_checksum) parts.push(`校验失败 ${r.bad_checksum}`);
+      showToast(
+        "图标包导入",
+        parts.join(","),
+        r.missing_files > 0 || r.bad_checksum > 0 ? "warn" : "success",
+      );
+      // Re-apply cache state so newly imported icons render immediately.
+      fetchIconsInBackground();
+    } catch (e) {
+      showToast("图标包导入失败", String(e), "error");
+    }
   }
 
   // Refresh apps for ALL selected devices, merge into unified list.
@@ -699,6 +749,11 @@
                 <Icon name={showSystemApps ? "check_box" : "check_box_outline_blank"} size={16} />
                 <span>显示系统应用</span>
               </button>
+              <div class="menu-divider"></div>
+              <button class="menu-item" onclick={() => { menuOpen = false; importIconSeed(); }}>
+                <Icon name="image" size={16} />
+                <span>导入图标包</span>
+              </button>
             </div>
           {/if}
         </div>
@@ -763,24 +818,9 @@
                     onerror={(e) => { const img = e.target as HTMLImageElement; img.style.display = "none"; }}
                   />
                 {:else}
-                  <svg class="app-icon-fallback" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
-                    <!-- Blue rounded rect background -->
-                    <path d="M828.235294 1016.470588H195.764706c-103.981176 0-188.235294-84.254118-188.235294-188.235294V195.764706C7.529412 91.783529 91.783529 7.529412 195.764706 7.529412h632.470588c103.981176 0 188.235294 84.254118 188.235294 188.235294v632.470588c0 103.981176-84.254118 188.235294-188.235294 188.235294z" fill="#3D80FC" />
-                    <path d="M1016.470588 195.764706c0-103.981176-84.254118-188.235294-188.235294-188.235294H195.764706c-35.689412 0-69.12 9.938824-97.581177 27.25647L1003.595294 896.752941c8.282353-21.232941 12.875294-44.348235 12.875294-68.517647V195.764706z" fill="#4F8BFC" />
-                    <path d="M195.764706 1016.470588h632.470588c103.981176 0 188.235294-84.254118 188.235294-188.235294V195.764706c0-23.868235-4.517647-46.757647-12.649412-67.764706L37.044706 929.430588C70.550588 981.76 129.054118 1016.470588 195.764706 1016.470588z" fill="#4988FC" />
-                    <!-- APP text as paths (white) -->
-                    <g fill="#FFFFFF">
-                      <g transform="translate(62,660) scale(0.213726,-0.213726)">
-                        <path d="M1133 0 1008 360H471L346 0H51L565 1409H913L1425 0ZM739 1192 733 1170Q723 1134 709 1088Q695 1042 537 582H942L803 987L760 1123Z" />
-                      </g>
-                      <g transform="translate(378.1,660) scale(0.213726,-0.213726)">
-                        <path d="M1296 963Q1296 827 1234 720Q1172 613 1056.5 554.5Q941 496 782 496H432V0H137V1409H770Q1023 1409 1159.5 1292.5Q1296 1176 1296 963ZM999 958Q999 1180 737 1180H432V723H745Q867 723 933 783.5Q999 844 999 958Z" />
-                      </g>
-                      <g transform="translate(670.05,660) scale(0.213726,-0.213726)">
-                        <path d="M1296 963Q1296 827 1234 720Q1172 613 1056.5 554.5Q941 496 782 496H432V0H137V1409H770Q1023 1409 1159.5 1292.5Q1296 1176 1296 963ZM999 958Q999 1180 737 1180H432V723H745Q867 723 933 783.5Q999 844 999 958Z" />
-                      </g>
-                    </g>
-                  </svg>
+                  <div class="app-icon-mono" style={monoStyle(app.bundle_name)} aria-hidden="true">
+                    {initialOf(appDisplayName(app) || app.bundle_name)}
+                  </div>
                 {/if}
                 {#if app.is_launchable && app.module_name}
                   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -936,11 +976,20 @@
     color: white;
   }
 
-  /* Fallback icon: default app icon SVG — blue rounded rect + APP text in SVG */
-  .app-icon-fallback {
+  /* Monogram fallback: hashed tint + app initial */
+  .app-icon-mono {
     width: 48px;
     height: 48px;
     flex-shrink: 0;
+    border-radius: 22%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 600;
+    font-size: 22px;
+    color: #fff;
+    background: linear-gradient(135deg, var(--mono-bg, #3d80fc), var(--mono-bg2, #4f8bfc));
+    user-select: none;
   }
 
   /* Launch button overlay on app icon */
@@ -952,14 +1001,14 @@
 
   /* Subtle filter for consistent visual depth */
   .app-icon-img,
-  .app-icon-fallback {
+  .app-icon-mono {
     filter: var(--icon-drop-shadow);
     transition: filter var(--transition-fast);
   }
 
   /* Darken icon on hover so the launch button is visible */
   .app-icon:hover .app-icon-img,
-  .app-icon:hover .app-icon-fallback {
+  .app-icon:hover .app-icon-mono {
     filter: brightness(var(--icon-brightness-hover)) var(--icon-drop-shadow);
   }
 

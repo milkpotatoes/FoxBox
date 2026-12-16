@@ -1317,6 +1317,97 @@ async fn fetch_icons(app: tauri::AppHandle, bundle_names: Vec<String>) -> Result
     Ok(results)
 }
 
+/// Import an icon seed pack (manifest.json + icons/ layout) into the user's
+/// icon cache. Fills only entries without real icon data; user-fetched icons
+/// are never overwritten. Entry paths are validated against directory escape.
+#[tauri::command]
+async fn import_icon_seed(
+    state: tauri::State<'_, Arc<Mutex<IconCache>>>,
+    dir: String,
+) -> Result<serde_json::Value, String> {
+    use sha2::{Digest, Sha256};
+    let root = std::path::PathBuf::from(&dir);
+    let manifest_path = root.join("manifest.json");
+    let raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid manifest.json: {e}"))?;
+    let entries = manifest
+        .get("entries")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "manifest.json has no \"entries\" object".to_string())?;
+
+    let cache = state.lock().map_err(|e| e.to_string())?;
+    let (mut imported, mut skipped, mut missing, mut bad_hash) = (0usize, 0usize, 0usize, 0usize);
+
+    for (bundle, meta) in entries {
+        let Some(file) = meta.get("file").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let rel = std::path::Path::new(file);
+        if rel.is_absolute()
+            || rel.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            missing += 1;
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(root.join(rel)) else {
+            missing += 1;
+            continue;
+        };
+        if let Some(expect) = meta.get("sha256").and_then(|v| v.as_str()) {
+            let got = format!("{:x}", Sha256::digest(&bytes));
+            if !got.eq_ignore_ascii_case(expect) {
+                bad_hash += 1;
+                continue;
+            }
+        }
+        if cache.get_blob(bundle).is_some() {
+            skipped += 1;
+            continue;
+        }
+        let mime = meta
+            .get("mime")
+            .and_then(|v| v.as_str())
+            .filter(|m| !m.is_empty() && *m != "application/octet-stream")
+            .unwrap_or("image/png");
+        let name = meta.get("app_name").and_then(|v| v.as_str()).unwrap_or("");
+        // put() is INSERT OR REPLACE — preserve an existing app name when the
+        // seed entry carries none (negative-cache rows keep fetched names).
+        let app_name = if name.is_empty() { cache.get(bundle).1 } else { name.to_string() };
+        cache.put(bundle, Some(&bytes), mime, &app_name);
+        imported += 1;
+    }
+
+    let mut blacklisted = 0usize;
+    if let Ok(raw) = std::fs::read_to_string(root.join("blacklist.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(map) = v.as_object() {
+                for (bundle, reason) in map {
+                    if cache.conn.execute(
+                        "INSERT OR IGNORE INTO blacklist (bundle_name, reason) VALUES (?1, ?2)",
+                        rusqlite::params![bundle, reason.as_str().unwrap_or("")],
+                    ).is_ok() {
+                        blacklisted += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    eprintln!(
+        "[FoxBox] Seed import from {}: {} imported, {} skipped, {} missing, {} bad checksum, {} blacklist rows",
+        dir, imported, skipped, missing, bad_hash, blacklisted
+    );
+    Ok(serde_json::json!({
+        "imported": imported,
+        "skipped_existing": skipped,
+        "missing_files": missing,
+        "bad_checksum": bad_hash,
+        "blacklisted": blacklisted,
+    }))
+}
+
 /// Resolve the tasks directory.
 ///
 /// Search order:
@@ -2233,6 +2324,7 @@ pub fn run() {
             kill_pty,
             get_pty_process_name,
             fetch_icons,
+            import_icon_seed,
             list_task_templates,
             read_task_entry,
             get_api_port,

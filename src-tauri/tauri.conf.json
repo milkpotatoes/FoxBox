@@ -28,8 +28,7 @@
     "targets": ["nsis", "appimage"],
     "resources": [
       "../tasks",
-      "../bin",
-      "icon_cache.db"
+      "../bin"
     ],
     "icon": [
       "icons/32x32.png",

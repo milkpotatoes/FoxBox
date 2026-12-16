@@ -29,6 +29,7 @@ portable-pty = "0.9"
 base64 = "0.22"
 which = "7"
 rusqlite = { version = "0.31", features = ["bundled"] }
+sha2 = "0.10"
 ureq = "3"
 axum = { version = "0.7", features = ["ws"] }
 futures-util = "0.3"
